@@ -2268,7 +2268,10 @@ namespace Opc.Ua.Client
                 // The session raises Notification with this message after it is saved,
                 // when a handler is attached now. The mark stays with the subscription,
                 // also when it moves to another session.
-                delivery ??= (Session as Session)?.GetNotificationDelivery();
+                if (delivery == null && Session is Session { RequiresMaterializedNotifications: true } owner)
+                {
+                    delivery = owner.GetNotificationDelivery();
+                }
                 if (delivery is not { RequiresMaterializedNotifications: true } || message.NotificationData.Count == 0)
                 {
                     delivery = null;
@@ -4488,8 +4491,7 @@ namespace Opc.Ua.Client
                 if (session is Session target && ReferenceEquals(target, entry.RepublishOwner))
                 {
                     // A transferred body must not be decoded through the previous session's type cache.
-                    delivery = target.GetNotificationDelivery() ??
-                        throw new ServiceResultException(StatusCodes.BadNotSupported);
+                    delivery = target.GetNotificationDelivery();
                 }
                 RepublishResponse response = await SubscriptionServiceDelivery.Control(session)
                     .RepublishAsync(null, subscriptionId, sequenceNumber, ct).ConfigureAwait(false);

@@ -1101,10 +1101,13 @@ namespace Opc.Ua.Client.Tests.WebApi
         /// A replacement received after transfer notifies its own session exactly once, even when
         /// the original was saved before any source session handler was attached.
         /// </summary>
-        [TestCase(false)]
-        [TestCase(true)]
+        [TestCase(false, ComplexTypeDelivery.Materialized)]
+        [TestCase(true, ComplexTypeDelivery.Materialized)]
+        [TestCase(true, ComplexTypeDelivery.Explicit)]
+        [TestCase(true, null)]
         [CancelAfter(10_000)]
-        public async Task ClassicRepublishNotifiesOnlyReplacementOwnerAsync(bool sourceHandler, CancellationToken ct)
+        public async Task ClassicRepublishNotifiesOnlyReplacementOwnerAsync(
+            bool sourceHandler, ComplexTypeDelivery? targetMode, CancellationToken ct)
         {
             var factory = new Mock<ISubscriptionEngineFactory>();
             factory.Setup(f => f.Create(It.IsAny<ISubscriptionEngineContext>()))
@@ -1120,7 +1123,11 @@ namespace Opc.Ua.Client.Tests.WebApi
                     SequenceNumber = 1,
                     NotificationData = [new ExtensionObject(new DataChangeNotification
                     {
-                        MonitoredItems = [new MonitoredItemNotification { ClientHandle = 1 }]
+                        MonitoredItems = [new MonitoredItemNotification
+                        {
+                            ClientHandle = 1,
+                            Value = new DataValue(new ExtensionObject(new BuildInfo { ProductName = "replacement" }))
+                        }]
                     })]
                 }
             };
@@ -1128,7 +1135,7 @@ namespace Opc.Ua.Client.Tests.WebApi
             using var republish = new StubHandler((_, _) => Task.FromResult(
                 new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) }));
             using WebApiTransportChannel to = await OpenChannelAsync(republish).ConfigureAwait(false);
-            await using Session target = CreateSession(to, ComplexTypeDelivery.Materialized, factory.Object);
+            await using Session target = CreateSession(to, targetMode, factory.Object);
             var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var delivered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1174,6 +1181,13 @@ namespace Opc.Ua.Client.Tests.WebApi
             Assert.That(notified, Has.Count.EqualTo(1));
             Assert.That(notified[0], Is.SameAs(subscription.LastNotification));
             Assert.That(notified[0], Is.Not.SameAs(response.NotificationMessage));
+            Assert.That(notified[0].NotificationData[0].TryGetValue(out DataChangeNotification? change), Is.True);
+            ExtensionObject body = change!.MonitoredItems[0].Value.WrappedValue.GetExtensionObject();
+            Assert.That(body.TryGetValue(out BuildInfo? _), Is.EqualTo(targetMode != ComplexTypeDelivery.Explicit));
+            if (targetMode == ComplexTypeDelivery.Explicit)
+            {
+                Assert.That(body.Encoding, Is.EqualTo(ExtensionObjectEncoding.Json));
+            }
         }
 
         /// <summary>

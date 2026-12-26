@@ -13,11 +13,11 @@ namespace Opc.Ua.Client
     public partial class Session
     {
         /// <summary>
-        /// Gets the delivery policy for a classic message saved outside an engine callback.
+        /// Gets the session's notification callbacks and delivery policy for a classic message.
         /// </summary>
-        internal INotificationDelivery? GetNotificationDelivery()
+        internal INotificationDelivery GetNotificationDelivery()
         {
-            return RequiresMaterializedNotifications ? new SessionEngineContext(this) : null;
+            return new SessionEngineContext(this);
         }
 
         /// <summary>

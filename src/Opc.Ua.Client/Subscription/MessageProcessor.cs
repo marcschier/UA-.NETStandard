@@ -985,7 +985,7 @@ namespace Opc.Ua.Client.Subscriptions
                 {
                     await DispatchDataMessageAsync(pending, ct).ConfigureAwait(false);
                 }
-                else if (!await TryRepublishAsync(seq, curSeqNum, ct).ConfigureAwait(false))
+                else if (!await TryRepublishGapAsync(seq, curSeqNum, ct).ConfigureAwait(false))
                 {
                     break;
                 }
@@ -1139,11 +1139,15 @@ namespace Opc.Ua.Client.Subscriptions
         private async ValueTask DispatchDataMessageAsync(
             IncomingMessage incoming,
             CancellationToken ct,
-            OriginalRecovery recovery = OriginalRecovery.None)
+            OriginalRecovery recovery = OriginalRecovery.None,
+            Func<uint, ValueTask>? beforeDispatch = null)
         {
             uint sequenceNumber = incoming.Message.SequenceNumber;
-            LastDataSequenceNumberProcessed = sequenceNumber;
-            LastSequenceNumberProcessed = sequenceNumber;
+            if (beforeDispatch == null)
+            {
+                LastDataSequenceNumberProcessed = sequenceNumber;
+                LastSequenceNumberProcessed = sequenceNumber;
+            }
             m_notDispatched.Remove(sequenceNumber);
             RemovePendingMessage(sequenceNumber, incoming.Message);
             if (recovery == OriginalRecovery.None && incoming.RecoveryEpoch != m_recoveryEpoch)
@@ -1156,7 +1160,12 @@ namespace Opc.Ua.Client.Subscriptions
                 incoming.Message,
                 PublishState.None,
                 incoming.StringTable ?? [],
-                ct, recovery).ConfigureAwait(false);
+                ct, recovery, beforeDispatch).ConfigureAwait(false);
+            if (beforeDispatch != null)
+            {
+                // Earlier originals may have arrived while this transfer slot was being converted.
+                AdvanceRecoveredSequence(sequenceNumber);
+            }
         }
 
         /// <summary>
@@ -1756,7 +1765,7 @@ namespace Opc.Ua.Client.Subscriptions
                     await DispatchDataMessageAsync(pending, ct).ConfigureAwait(false);
                     continue;
                 }
-                if (!await TryRepublishAsync(
+                if (!await TryRepublishGapAsync(
                     seq,
                     keepAliveSeqNum,
                     ct)
@@ -1972,6 +1981,20 @@ namespace Opc.Ua.Client.Subscriptions
             m_recoveryRepublishCount = 0;
             m_recoveryRepublishFailures = 0;
             m_recoveryNotDispatchedPruned = false;
+        }
+
+        /// <summary>
+        /// Carries the first failed attempt for a blocking gap into the same bounded retry as a transfer.
+        /// </summary>
+        private async ValueTask<bool> TryRepublishGapAsync(uint missing, uint current, CancellationToken ct)
+        {
+            bool recovered = await TryRepublishAsync(missing, current, ct).ConfigureAwait(false);
+            if (!recovered && m_delivery != null && m_lastRepublishFailure == RepublishFailure.Transient)
+            {
+                m_notDispatched.Remove(missing);
+                m_retryTransfer = new TransferRecovery([missing], MessageGeneration, 1);
+            }
+            return recovered;
         }
 
         /// <summary>
@@ -2204,7 +2227,8 @@ namespace Opc.Ua.Client.Subscriptions
                         (recovery == OriginalRecovery.Reactivated && retired);
                     if (republish && pending == null && !m_delivery.NotificationRecoveryInProgress)
                     {
-                        if (await TryRepublishAsync(sequenceNumber, sequenceNumber, ct).ConfigureAwait(false))
+                        if (await TryRepublishAsync(sequenceNumber, sequenceNumber, ct, beforeDispatch)
+                            .ConfigureAwait(false))
                         {
                             return;
                         }
@@ -2552,6 +2576,11 @@ namespace Opc.Ua.Client.Subscriptions
                 // cancellation preserves progress already made and the
                 // next message is not treated as the first after create.
                 int advertisedIndex = 0;
+                Func<uint, ValueTask>? reconcile = null;
+                if (m_delivery != null)
+                {
+                    reconcile = DispatchPredecessorsAsync;
+                }
                 foreach (uint sequenceNumber in ordered)
                 {
                     while (advertisedIndex < advertised.Length &&
@@ -2611,7 +2640,7 @@ namespace Opc.Ua.Client.Subscriptions
                         // behind a gap. Deliver that copy instead of
                         // republishing it, so the gap timeout does not
                         // deliver it a second time.
-                        await DispatchDataMessageAsync(pending, ct, recovery).ConfigureAwait(false);
+                        await DispatchDataMessageAsync(pending, ct, recovery, reconcile).ConfigureAwait(false);
                     }
                     else if (originals != null && originals.Remove(sequenceNumber, out IncomingMessage queued))
                     {
@@ -2623,8 +2652,8 @@ namespace Opc.Ua.Client.Subscriptions
                         // transfer marker can overtake the Publish that arrived during Republish.
                         SettleRetiredSequence(sequenceNumber);
                     }
-                    else if (!await TryRepublishAsync(sequenceNumber, sequenceNumber, ct,
-                        m_delivery == null ? null : DispatchPredecessorsAsync).ConfigureAwait(false))
+                    else if (!await TryRepublishAsync(sequenceNumber, sequenceNumber, ct, reconcile)
+                        .ConfigureAwait(false))
                     {
                         bool terminal = m_delivery != null && m_lastRepublishFailure != RepublishFailure.None &&
                             (m_lastRepublishFailure != RepublishFailure.Transient ||
@@ -2697,7 +2726,7 @@ namespace Opc.Ua.Client.Subscriptions
 
                 ValueTask DispatchPredecessorsAsync(uint successor)
                 {
-                    // Republish supplied the successor. Do not extract a duplicate of that copy.
+                    // The worker already has the successor. Do not extract a duplicate of that copy.
                     return CollectThroughAsync(successor, includeSuccessor: false);
                 }
 
@@ -2739,7 +2768,7 @@ namespace Opc.Ua.Client.Subscriptions
                 {
                     try
                     {
-                        await DispatchDataMessageAsync(queued, ct, recovery).ConfigureAwait(false);
+                        await DispatchDataMessageAsync(queued, ct, recovery, reconcile).ConfigureAwait(false);
                     }
                     finally
                     {

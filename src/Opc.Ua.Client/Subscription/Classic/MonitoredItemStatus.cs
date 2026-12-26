@@ -217,7 +217,16 @@ namespace Opc.Ua.Client
 
             Error = error;
 
-            SetFilterResult(result.FilterResult);
+            if (ServiceResult.IsGood(error) || !result.FilterResult.IsNull)
+            {
+                SetFilterResult(result.FilterResult);
+            }
+            else
+            {
+                // No new result: retain the accepted filter but discard prior response diagnostics.
+                RawFilterResult = default;
+                FilterResultError = null;
+            }
             if (ServiceResult.IsGood(error))
             {
                 ClientHandle = request.RequestedParameters.ClientHandle;

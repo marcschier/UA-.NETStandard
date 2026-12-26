@@ -2205,16 +2205,25 @@ namespace Opc.Ua.Client.Subscriptions
         }
 
         /// <summary>
-        /// An original arriving during conversion of the republished successor is still delivered first.
+        /// A predecessor arriving during conversion is delivered first, regardless of the successor's source.
         /// </summary>
-        [Test]
+        [TestCase("republished")]
+        [TestCase("buffered")]
+        [TestCase("queued")]
         [CancelAfter(10_000)]
-        public async Task TransferRechecksIngressAfterSuccessorConversionAsync(CancellationToken ct)
+        public async Task TransferRechecksIngressAfterSuccessorConversionAsync(string source, CancellationToken ct)
         {
+            var first = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var delivery = new FakeNotificationDelivery(async (message, token) =>
             {
+                if (source == "queued" && message.SequenceNumber == 1)
+                {
+                    first.TrySetResult(true);
+                    await resume.Task.WaitAsync(token).ConfigureAwait(false);
+                }
                 if (message.SequenceNumber == 3)
                 {
                     entered.TrySetResult(true);
@@ -2226,14 +2235,60 @@ namespace Opc.Ua.Client.Subscriptions
             await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
                 new FakeTimeProvider(), delivery) { Id = 50 };
             await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
-            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
-            await sut.RecoverTransferredMessagesAsync([3], ct).ConfigureAwait(false);
+            if (source == "queued")
+            {
+                await first.Task.WaitAsync(ct).ConfigureAwait(false);
+                await sut.RecoverTransferredMessagesAsync([3], ct).ConfigureAwait(false);
+                await sut.OnPublishReceivedAsync(BuildDataChangeMessage(3), [3], []).ConfigureAwait(false);
+                resume.SetResult(true);
+            }
+            else
+            {
+                await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+                if (source == "buffered")
+                {
+                    await sut.OnPublishReceivedAsync(BuildDataChangeMessage(3), [3], []).ConfigureAwait(false);
+                    await WaitForMissingCountAsync(sut, 1).ConfigureAwait(false);
+                }
+                await sut.RecoverTransferredMessagesAsync([3], ct).ConfigureAwait(false);
+            }
             await entered.Task.WaitAsync(ct).ConfigureAwait(false);
             await sut.OnPublishReceivedAsync(BuildDataChangeMessage(2), [2], []).ConfigureAwait(false);
             release.SetResult(true);
             await m_completion.WaitForQueuedAckAsync(3).WaitAsync(ct).ConfigureAwait(false);
             Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3 }));
             Assert.That(m_completion.QueuedAcks.Select(a => a.SequenceNumber), Is.EqualTo(sut.DataSequenceNumbers));
+            if (source != "republished")
+            {
+                VerifyNoRepublish();
+            }
+        }
+
+        /// <summary>
+        /// Repeated advertisements of the same gap share a retry budget even without a retired original.
+        /// </summary>
+        [Test]
+        [CancelAfter(10_000)]
+        public async Task KeepAliveGapRetriesStayBoundedAfterReactivationAsync(CancellationToken ct)
+        {
+            var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
+            await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
+                new FakeTimeProvider(), delivery) { Id = 50 };
+            SetupRepublishFailingFirst(2, 10);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+            sut.RecoverAfterReactivation();
+            for (int i = 0; i < 4; i++)
+            {
+                sut.KeepAliveNotificationReceived.Reset();
+                await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 3 }, [2], [])
+                    .ConfigureAwait(false);
+                await sut.KeepAliveNotificationReceived.WaitAsync(ct).ConfigureAwait(false);
+            }
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(3), [2, 3], []).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 4).ConfigureAwait(false);
+            m_mockServices.Verify(s => s.RepublishAsync(null, 50, 2, It.IsAny<CancellationToken>()), Times.Exactly(3));
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 3 }));
         }
 
         /// <summary>

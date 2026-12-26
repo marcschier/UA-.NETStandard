@@ -468,6 +468,7 @@ namespace Opc.Ua.Client
                         "Could not decode the retained binary value.");
                 }
                 ValidateSource(this, cache);
+                CheckDeadline();
                 return new ExtensionObject(value.TypeId, decoded);
             }
 

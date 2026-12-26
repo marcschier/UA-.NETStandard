@@ -210,6 +210,37 @@ namespace Opc.Ua.Client.Tests.ComplexTypes
         }
 
         /// <summary>
+        /// The last cached codec can exhaust the deadline even though there is no next lookup.
+        /// </summary>
+        [Test]
+        public async Task CachedReadTimeoutRetainsTheFinalResultPathAsync()
+        {
+            await using SessionMock session = SessionMock.Create();
+            session.SetConnected();
+            var clock = new FakeTimeProvider();
+            var codec = new Mock<IEncodeableType>();
+            codec.SetupGet(type => type.Type).Returns(typeof(BuildInfo));
+            codec.SetupGet(type => type.XmlName).Returns(new System.Xml.XmlQualifiedName("SlowBuildInfo"));
+            codec.Setup(type => type.CreateInstance()).Returns(() =>
+            {
+                clock.Advance(s_materialized.ResolutionTimeout);
+                return new BuildInfo();
+            });
+            var value = new BuildInfo();
+            session.MessageContext.Factory.Builder.AddEncodeableType(value.BinaryEncodingId, codec.Object).Commit();
+            await using var owner = new ComplexTypeCoordinator(session, s_materialized, clock);
+            var received = new ReadResponse { Results = [new DataValue(Capture(owner, value))] };
+
+            ComplexTypeDeliveryException? failure = await Assert.ThrowsAsync<ComplexTypeDeliveryException>(
+                async () => await owner.DeliverAsync(received, CancellationToken.None).ConfigureAwait(false))
+                .ConfigureAwait(false);
+            Assert.That(failure!.StatusCode, Is.EqualTo(StatusCodes.BadTimeout));
+            Assert.That(failure.Paths.Count, Is.EqualTo(1));
+            Assert.That(failure.Paths[0], Is.EqualTo("ReadResponse.Results[0].Body"));
+            Assert.That(failure.Response, Is.SameAs(received));
+        }
+
+        /// <summary>
         /// The generated event readers distinguish retained fields from absent optional fields.
         /// </summary>
         [Test]

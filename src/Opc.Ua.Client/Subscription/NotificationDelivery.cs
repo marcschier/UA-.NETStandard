@@ -92,8 +92,10 @@ namespace Opc.Ua.Client
             try
             {
                 DetachDeferredBodies(received);
-                NotificationMessage typed = await delivery.MaterializeNotificationAsync(received, ct)
-                    .ConfigureAwait(false);
+                // A classic transfer can replace a materialized receipt on an Explicit or ordinary session.
+                NotificationMessage typed = delivery.RequiresMaterializedNotifications
+                    ? await delivery.MaterializeNotificationAsync(received, ct).ConfigureAwait(false)
+                    : received;
                 for (int i = 0; i < typed.NotificationData.Count; i++)
                 {
                     if (!typed.NotificationData[i].TryGetValue(out NotificationData? payload) ||

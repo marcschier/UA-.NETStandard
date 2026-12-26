@@ -619,8 +619,8 @@ attribute to find out which type it declares.
 
 The cache holds **definitions, not values**. Each read can return different bytes. Each `ResolveAsync` returns
 a fresh instance. Concurrent callers share metadata requests, not mutable values. Cancelling a waiter does
-not cancel another caller's discovery. A closure
-larger than the cache can be decoded from a temporary image if it fits `MaxTypesPerLoad`. The default builder
+not cancel another caller's discovery. A set of dependencies larger than the cache can be decoded from a
+temporary image if it fits `MaxTypesPerLoad`. The default builder
 uses runtime structures and works without dynamic code. Evicting a registration cannot unload an individual CLR
 type created by a custom Reflection.Emit builder.
 
@@ -646,10 +646,10 @@ CPU is client process time; bytes are managed allocations, not retained memory.
 
 | Delivery | Fresh CPU (ms) | Fresh elapsed (ms) | Fresh bytes | Warm CPU (us) | Warm elapsed (us) | Warm bytes |
 |---|---:|---:|---:|---:|---:|---:|
-| Full | 17.04 | 17.10 | 3,973,854 | 69.64 | 73.21 | 1,912 |
-| Materialized | 7.44 | 5.90 | 692,001 | 74.57 | 78.14 | 3,920 |
-| Explicit, receive without resolving | 5.41 | 4.55 | 281,714 | 72.72 | 76.73 | 2,200 |
-| Explicit, resolve every read | 7.19 | 5.54 | 691,799 | 72.65 | 79.22 | 3,840 |
+| Full | 16.17 | 16.64 | 3,971,945 | 69.44 | 73.36 | 1,912 |
+| Materialized | 7.27 | 5.60 | 686,895 | 75.49 | 78.03 | 3,928 |
+| Explicit, receive without resolving | 5.27 | 4.39 | 281,694 | 70.43 | 74.62 | 2,200 |
+| Explicit, resolve every read | 7.29 | 5.52 | 687,037 | 74.05 | 78.76 | 3,848 |
 
 Materialized saves 83% of first-cycle allocations by skipping unused definitions. On a warm read, full
 loading decodes the new value directly from the response. Materialized first retains the encoded body,
@@ -657,15 +657,15 @@ then decodes it into a private result so a codec failure leaves the original res
 binary results share a cache lookup and reuse the thread's decoder, but each still needs its own value.
 Explicit avoids conversion only if the application does not resolve the body.
 
-For this workload, Materialized saves 3,281,853 bytes on the first cycle and costs 2,008 extra bytes per
+For this workload, Materialized saves 3,285,050 bytes on the first cycle and costs 2,016 extra bytes per
 subsequent read. That cancels out after about 1,630 more reads. This estimates cumulative allocation,
-not elapsed time or live memory. The median warm working set is 87-91 MiB across modes. Explicit without
+not elapsed time or live memory. The median warm working set is 87-90 MiB across modes. Explicit without
 resolution saves 93% of first-cycle allocations but does not give the application a typed value.
 
 If all required codecs are **already registered**, leave lazy discovery off. No full load is needed.
 With `--scenario read --node-type structure --nodes 10 --sessions 1`, ten registered `BuildInfo` values
-in one request cost 2,119 bytes and 69.61 microseconds of client CPU with full loading, 5,706 bytes and
-74.56 microseconds with Explicit (receipt only), and 10,802 bytes and 84.07 microseconds with Materialized.
+in one request cost 2,119 bytes and 69.63 microseconds of client CPU with full loading, 5,708 bytes and
+71.57 microseconds with Explicit (receipt only), and 10,808 bytes and 82.40 microseconds with Materialized.
 This control measures the cost of retaining and delivering values without a type discovery miss.
 
 ### Implementation map
@@ -716,10 +716,12 @@ decoded before reactivation can arrive after it; the live session can recover it
 - **Classic:** The worker waits up to 10 seconds for session and channel recovery, including managed reconnect
   backoff, then tries once in the original delivery slot. With `RepublishAfterTransfer`, a live transfer
   reserves advertised copies until conversion finishes. If the old decoder fails, the new session requests
-  and decodes the replacement. Buffered successors wait for earlier gaps. After three unsuccessful Republish
-  attempts on a blocking gap, the worker signals `MessagesLost` and advances. The target engine queues the
+  the replacement and applies its own delivery policy. Buffered successors wait for earlier gaps. After three
+  unsuccessful Republish attempts on a blocking gap, the worker signals `MessagesLost` and advances.
+  The target engine queues the
   acknowledgement for the same subscription lifetime.
-- **V2:** After a transient failure, the next Publish or keep-alive triggers a retry before newer data.
+- **V2:** Before delivering a transferred message, the worker checks again for earlier originals that arrived
+  during conversion. After a transient failure, the next Publish or keep-alive triggers a retry before newer data.
   The limit is three attempts per sequence, including advertised sequences with no local original.
   After exhausting recovery, the worker advances rather than delivering the missing value out of order.
 

@@ -387,6 +387,33 @@ namespace Opc.Ua.Client.Tests
             }, 0, [], new ResponseHeader());
             Assert.That(item.Status.RawFilterResult, Is.EqualTo(second));
             Assert.That(item.Status.Error!.Code, Is.EqualTo(StatusCodes.BadMonitoredItemFilterInvalid));
+            item.SetModifyResult(new MonitoredItemModifyRequest(), new MonitoredItemModifyResult
+            {
+                StatusCode = StatusCodes.BadMonitoredItemFilterInvalid
+            }, 0, [], new ResponseHeader());
+            Assert.That(item.Status.RawFilterResult.IsNull, Is.True);
+        }
+
+        /// <summary>
+        /// A rejected modification with no new diagnostics leaves the accepted filter result in place.
+        /// </summary>
+        [Test]
+        public void EmptyRejectionKeepsAcceptedFilterResult()
+        {
+            MonitoredItem item = CreateItem();
+            item.SetCreateResult(BuildCreateRequest(), new MonitoredItemCreateResult
+            {
+                MonitoredItemId = 1,
+                FilterResult = new ExtensionObject(new EventFilterResult())
+            }, 0, [], new ResponseHeader());
+            MonitoringFilterResult? accepted = item.Status.FilterResult;
+            Assert.That(accepted, Is.InstanceOf<EventFilterResult>());
+            item.SetModifyResult(new MonitoredItemModifyRequest(), new MonitoredItemModifyResult
+            {
+                StatusCode = StatusCodes.BadMonitoredItemFilterInvalid
+            }, 0, [], new ResponseHeader());
+            Assert.That(item.Status.FilterResult, Is.SameAs(accepted));
+            Assert.That(item.Status.RawFilterResult.IsNull, Is.True);
         }
 
         [Test]
