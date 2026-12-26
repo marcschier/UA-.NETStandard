@@ -2069,13 +2069,17 @@ namespace Opc.Ua.Client.Subscriptions
                 return message;
             });
             SetupRepublishFailingFirst(2, 1, unavailable: true);
+            var clock = new FakeTimeProvider();
             await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
-                new FakeTimeProvider(), delivery) { Id = 50 };
+                clock, delivery) { Id = 50 };
             await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
             await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
             await sut.OnPublishReceivedAsync(original, [2, 3], []).ConfigureAwait(false);
             await WaitForMissingCountAsync(sut, 1).ConfigureAwait(false);
             await sut.RecoverTransferredMessagesAsync([2, 3], ct).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 2).ConfigureAwait(false);
+            Assert.That(entered.Task.IsCompleted, Is.False);
+            clock.Advance(TimeSpan.FromSeconds(3));
             await entered.Task.WaitAsync(ct).ConfigureAwait(false);
             sut.RecoverAfterReactivation();
             release.SetResult(true);
@@ -2252,8 +2256,18 @@ namespace Opc.Ua.Client.Subscriptions
                 }
                 await sut.RecoverTransferredMessagesAsync([3], ct).ConfigureAwait(false);
             }
-            await entered.Task.WaitAsync(ct).ConfigureAwait(false);
+            if (source == "buffered")
+            {
+                // This gap was already proven at receipt, so conversion itself waits for 2.
+                await WaitForKeepAliveBarrierAsync(sut, 2).ConfigureAwait(false);
+                Assert.That(entered.Task.IsCompleted, Is.False);
+            }
+            else
+            {
+                await entered.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
             await sut.OnPublishReceivedAsync(BuildDataChangeMessage(2), [2], []).ConfigureAwait(false);
+            await entered.Task.WaitAsync(ct).ConfigureAwait(false);
             release.SetResult(true);
             await m_completion.WaitForQueuedAckAsync(3).WaitAsync(ct).ConfigureAwait(false);
             Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3 }));
@@ -2500,9 +2514,6 @@ namespace Opc.Ua.Client.Subscriptions
             }
             else
             {
-                clock.Advance(TimeSpan.FromMilliseconds(150));
-                await WaitForKeepAliveBarrierAsync(sut, 2).ConfigureAwait(false);
-                await WaitForKeepAliveBarrierAsync(sut, 2).ConfigureAwait(false);
                 await sut.RecoverTransferredMessagesAsync([2, 4], ct).ConfigureAwait(false);
             }
             await WaitForKeepAliveBarrierAsync(sut, 4).ConfigureAwait(false);
