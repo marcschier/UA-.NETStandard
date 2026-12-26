@@ -173,8 +173,10 @@ namespace Opc.Ua.Client.Subscriptions
         }
 
         private bool RecoveryPending =>
-            (m_retiredSequence != 0 && m_gapTail == null) ||
-            m_retryTransfer != null || Volatile.Read(ref m_transfer) != null;
+            RetirementBlocksDelivery || m_retryTransfer != null || Volatile.Read(ref m_transfer) != null;
+
+        private bool RetirementBlocksDelivery =>
+            m_retiredSequence != 0 && m_gapTail?.SuspendedSequence != m_retiredSequence;
 
         /// <summary>
         /// The gap buffer reached its limit in messages or in retained bytes, so the
@@ -786,7 +788,7 @@ namespace Opc.Ua.Client.Subscriptions
         {
             uint curSeqNum = incoming.Message.SequenceNumber;
             uint retired = m_retiredSequence;
-            if (retired != 0 && m_gapTail == null && m_retryTransfer == null && Volatile.Read(ref m_transfer) == null &&
+            if (RetirementBlocksDelivery && m_retryTransfer == null && Volatile.Read(ref m_transfer) == null &&
                 m_delivery?.NotificationRecoveryInProgress != true &&
                 incoming.AvailableSequenceNumbers.Contains(retired))
             {
@@ -1315,13 +1317,13 @@ namespace Opc.Ua.Client.Subscriptions
                     return;
                 }
 
-                // Skip up to the newer of the oldest buffered message and the
-                // keep-alive that proved a gap. Everything before it was sent.
+                // Ordered conversion gives each hole its own deadline. Ordinary dispatch
+                // retains its existing keep-alive high-water mark.
                 uint gapEnd = m_keepAliveGapEnd;
                 if (m_pendingMessages.Count != 0)
                 {
                     uint firstPending = GetOldestPendingSequenceNumber();
-                    if (gapEnd == 0 || IsNewerSequenceNumber(firstPending, gapEnd))
+                    if (m_delivery != null || gapEnd == 0 || IsNewerSequenceNumber(firstPending, gapEnd))
                     {
                         gapEnd = firstPending;
                     }
@@ -2938,6 +2940,12 @@ namespace Opc.Ua.Client.Subscriptions
 
                 bool IsOrdinaryGap(uint number)
                 {
+                    if (previousDataSequenceNumber == 0 && LastDataSequenceNumberProcessed != 0 &&
+                        ordinaryGapEnd != 0 && IsNewerSequenceNumber(ordinaryGapEnd, number))
+                    {
+                        // The walk itself can establish the first cursor from an admitted original.
+                        return true;
+                    }
                     return transfer.GapSequence == number || (transfer.GapSequence != 0 && ordinaryGapEnd != 0 &&
                         IsNewerSequenceNumber(number, transfer.GapSequence) &&
                         IsNewerSequenceNumber(ordinaryGapEnd, number));
@@ -2953,11 +2961,15 @@ namespace Opc.Ua.Client.Subscriptions
 
                 void HoldGapTail(int start)
                 {
-                    if (start < advertised.Length)
+                    uint suspended = m_retiredSequence != 0 &&
+                        IsNewerSequenceNumber(m_retiredSequence, m_unavailableGap)
+                        ? m_retiredSequence : 0;
+                    if (start < advertised.Length || suspended != 0)
                     {
                         m_gapTail = new TransferRecovery(advertised.AsSpan(start).ToArray(), generation, IsRetry: true)
                         {
-                            GapSequence = m_unavailableGap
+                            GapSequence = m_unavailableGap,
+                            SuspendedSequence = suspended
                         };
                     }
                 }
@@ -3205,6 +3217,11 @@ namespace Opc.Ua.Client.Subscriptions
             /// An ordinary gap keeps its original deadline when a retry reports the copy unavailable.
             /// </summary>
             public uint GapSequence { get; init; }
+
+            /// <summary>
+            /// The later retired slot that must wait for this gap. A newly retired predecessor still blocks.
+            /// </summary>
+            public uint SuspendedSequence { get; init; }
 
             /// <summary>
             /// A retired decoder needs a new activation, not a retry triggered by old ingress.

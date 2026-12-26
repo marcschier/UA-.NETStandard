@@ -2547,11 +2547,46 @@ namespace Opc.Ua.Client.Subscriptions
         }
 
         /// <summary>
-        /// A later buffered hole must not expire on the deadline for the first one.
+        /// A newly retired original cannot be settled by a tail saved before its retirement.
         /// </summary>
         [Test]
         [CancelAfter(10_000)]
-        public async Task LaterBufferedGapGetsItsOwnDeadlineAsync(CancellationToken ct)
+        public async Task RetiredOriginalBlocksPreviouslyHeldTailUntilReactivationAsync(CancellationToken ct)
+        {
+            NotificationMessage original = BuildDataChangeMessage(2);
+            var delivery = new FakeNotificationDelivery((message, _) =>
+            {
+                if (ReferenceEquals(message, original))
+                {
+                    throw new ServiceResultException(new NotificationConversionError(
+                        new ServiceResultException(StatusCodes.BadInvalidState), [], generationRetired: true));
+                }
+                return new ValueTask<NotificationMessage>(message);
+            });
+            SetupRepublish();
+            await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
+                new FakeTimeProvider(), delivery) { Id = 50 };
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(3), [3], []).ConfigureAwait(false);
+            await WaitForMissingCountAsync(sut, 1).ConfigureAwait(false);
+            await sut.RecoverTransferredMessagesAsync([3], ct).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
+            await sut.OnPublishReceivedAsync(original, [], []).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 4).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1 }));
+            sut.RecoverAfterReactivation();
+            await m_completion.WaitForQueuedAckAsync(3).WaitAsync(ct).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3 }));
+        }
+
+        /// <summary>
+        /// A later buffered hole must not expire on the deadline for the first one.
+        /// </summary>
+        [TestCase(false)]
+        [TestCase(true)]
+        [CancelAfter(10_000)]
+        public async Task LaterBufferedGapGetsItsOwnDeadlineAsync(bool keepAlive, CancellationToken ct)
         {
             var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
             var clock = new FakeTimeProvider();
@@ -2564,7 +2599,7 @@ namespace Opc.Ua.Client.Subscriptions
             clock.Advance(TimeSpan.FromMilliseconds(2400));
             await sut.OnPublishReceivedAsync(BuildDataChangeMessage(5), [], []).ConfigureAwait(false);
             await WaitForMissingCountAsync(sut, 2).ConfigureAwait(false);
-            await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, keepAlive ? 6u : 3u).ConfigureAwait(false);
             clock.Advance(TimeSpan.FromMilliseconds(150));
             await m_completion.WaitForQueuedAckAsync(2).WaitAsync(ct).ConfigureAwait(false);
             await WaitForKeepAliveBarrierAsync(sut, 4).ConfigureAwait(false);
