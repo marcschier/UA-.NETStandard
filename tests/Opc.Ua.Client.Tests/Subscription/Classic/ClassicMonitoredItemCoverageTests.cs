@@ -410,10 +410,21 @@ namespace Opc.Ua.Client.Tests
             Assert.That(accepted, Is.InstanceOf<EventFilterResult>());
             item.SetModifyResult(new MonitoredItemModifyRequest(), new MonitoredItemModifyResult
             {
+                StatusCode = StatusCodes.BadMonitoredItemFilterInvalid,
+                FilterResult = new ExtensionObject(new EventFilterResult())
+            }, 0, [], new ResponseHeader());
+            Assert.That(item.Status.FilterResult, Is.Not.SameAs(accepted));
+            item.SetModifyResult(new MonitoredItemModifyRequest(), new MonitoredItemModifyResult
+            {
                 StatusCode = StatusCodes.BadMonitoredItemFilterInvalid
             }, 0, [], new ResponseHeader());
             Assert.That(item.Status.FilterResult, Is.SameAs(accepted));
             Assert.That(item.Status.RawFilterResult.IsNull, Is.True);
+            var failure = new ComplexTypeDeliveryException(new ModifyMonitoredItemsResponse(),
+                ["Results[0].FilterResult"], new ServiceResultException(StatusCodes.BadDecodingError));
+            item.Status.FilterResultError = failure;
+            Assert.That(item.Status.FilterResult, Is.Null);
+            Assert.That(item.Status.FilterResultError, Is.SameAs(failure));
         }
 
         [Test]

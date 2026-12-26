@@ -578,8 +578,9 @@ fails rather than silently discarding a possible default instance. Eager decodin
   different identity. Earlier batches may already have changed the server.
 - When creating or modifying monitored items, inspect `RawFilterResult` and `FilterResultError` on the classic
   item status or the V2 `IMonitoredItemFilterResult` interface. A rejected filter can still carry diagnostics.
-  A failed filter-result conversion does not mean
-  the server rejected the item. The error contains the original results and server-assigned identifiers.
+  On a rejected Classic modification with no new diagnostics, `FilterResult` shows the last accepted result.
+  A failed filter-result conversion hides the typed result. It does not mean the server rejected the item.
+  The error contains the original results and server-assigned identifiers.
   During initial creation, the classic client keeps the issued IDs and tries to enable publishing before it
   reports a filter conversion error. This completion step has its own 10-second timeout, independent of caller
   cancellation. If activation also fails, check `CurrentPublishingEnabled` and the client log before retrying
@@ -718,11 +719,12 @@ decoded before reactivation can arrive after it; the live session can recover it
   reserves advertised copies until conversion finishes. If the old decoder fails, the new session requests
   the replacement and applies its own delivery policy. Buffered successors wait for earlier gaps. After three
   unsuccessful Republish attempts on a blocking gap, the worker signals `MessagesLost` and advances.
-  The target engine queues the
-  acknowledgement for the same subscription lifetime.
+  The target engine queues the acknowledgement for the same subscription lifetime.
 - **V2:** Before delivering a transferred message, the worker checks again for earlier originals that arrived
   during conversion. After a transient failure, the next Publish or keep-alive triggers a retry before newer data.
-  The limit is three attempts per sequence, including advertised sequences with no local original.
+  Repeated advertisements share the limit of three attempts per sequence, even without a local original.
+  If the server no longer has the missing message, the client can still accept an in-flight original
+  during the normal gap timeout.
   After exhausting recovery, the worker advances rather than delivering the missing value out of order.
 
 The failure observer receives local conversion errors. The client logs failed Republish calls separately.
