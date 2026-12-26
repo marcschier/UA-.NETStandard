@@ -124,9 +124,7 @@ namespace Opc.Ua.SourceGeneration
                 return false;
             }
 
-            if (!Enum.TryParse(m_options.Mode, ignoreCase: true, out type) ||
-                type is not (StackGenerationType.Stack or StackGenerationType.Models or
-                    StackGenerationType.All or StackGenerationType.Client))
+            if (!Enum.TryParse(m_options.Mode, ignoreCase: true, out type) || !Generators.IsStackGenerationMode(type))
             {
                 type = StackGenerationType.None;
                 m_context.ReportDiagnostic(
