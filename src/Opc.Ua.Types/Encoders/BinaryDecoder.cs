@@ -1695,6 +1695,12 @@ namespace Opc.Ua
                     encodeableTypeId);
             }
 
+            return ReadRegisteredEncodeable<T>(encodeableTypeId, activator);
+        }
+
+        private T ReadRegisteredEncodeable<T>(ExpandedNodeId encodeableTypeId, IEncodeableType activator)
+            where T : IEncodeable
+        {
             if (activator.CreateInstance() is not T encodeable)
             {
                 // The type id comes from the wire and need not name a T at all.
@@ -4359,24 +4365,40 @@ namespace Opc.Ua
                 ExtensionObjectCapture? capture = null)
             {
                 ReadOnlyMemory<byte> memory = binary;
-                using BinaryDecoder decoder = MemoryMarshal.TryGetArray(memory, out ArraySegment<byte> segment)
-                    ? new BinaryDecoder(segment, context)
-                    : new BinaryDecoder(memory.ToArray(), context);
-                IEncodeable value;
+                if (!MemoryMarshal.TryGetArray(memory, out ArraySegment<byte> segment))
+                {
+                    segment = new ArraySegment<byte>(memory.ToArray());
+                }
                 if (capture == null)
                 {
-                    value = activator.CreateInstance();
-                    value.Decode(decoder);
+                    using var probe = new BinaryDecoder(segment, context);
+                    IEncodeable probed = activator.CreateInstance();
+                    probed.Decode(probe);
+                    return probe.Position == binary.Length ? probed : null;
                 }
-                else
+
+                BinaryDecoder decoder = RentThreadDecoder(segment, context);
+                IEncodeable value;
+                try
                 {
                     decoder.InheritDecodingState(
                         capture.NamespaceMappings, capture.ServerMappings, capture.NestingLevel,
                         binary.Length, capture.m_recoveries?.ForDecode(capture.IsReplay));
-                    value = decoder.ReadEncodeable<IEncodeable>(null, capture.Raw.TypeId);
+                    value = decoder.ReadRegisteredEncodeable<IEncodeable>(capture.Raw.TypeId, activator);
+                    // Part 6 5.2.2.15: the entire body must belong to this value.
+                    if (decoder.Position != binary.Length)
+                    {
+                        DropThreadDecoder(decoder);
+                        return null;
+                    }
                 }
-                // Part 6 5.2.2.15: the entire body must belong to this value.
-                return decoder.Position == binary.Length ? value : null;
+                catch
+                {
+                    DropThreadDecoder(decoder);
+                    throw;
+                }
+                ReturnThreadDecoder(decoder);
+                return value;
             }
 
             private readonly DecoderRecoveries? m_recoveries;

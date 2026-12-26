@@ -321,17 +321,21 @@ namespace Opc.Ua.Client
         private async ValueTask ConvertAsync(
             IEncodeable copy, ComplexValueWalker walker, long started, CancellationToken ct)
         {
-            walker.Walk(copy);
-            if (walker.Bodies.Count == 0)
-            {
-                return;
-            }
             CancellationTokenSource? deadline = null;
             CancellationTokenSource? linked = null;
+            bool converting = false;
             try
             {
+                int firstRound = TryConvertCachedBinary() ? 1 : 0;
+                // A cached outer codec can still expose an unknown nested type.
+                walker.Walk(copy);
+                if (walker.Bodies.Count == 0 && firstRound == 0)
+                {
+                    return;
+                }
+                converting = true;
                 CheckDeadline();
-                for (int round = 0; walker.Bodies.Count != 0; round++)
+                for (int round = firstRound; walker.Bodies.Count != 0; round++)
                 {
                     if (round >= MaxNestingLevels)
                     {
@@ -388,7 +392,83 @@ namespace Opc.Ua.Client
             {
                 linked?.Dispose();
                 deadline?.Dispose();
-                m_cache.ResolutionDuration.Record(m_clock.GetElapsedTime(started).TotalMilliseconds);
+                if (converting)
+                {
+                    m_cache.ResolutionDuration.Record(m_clock.GetElapsedTime(started).TotalMilliseconds);
+                }
+            }
+
+            bool TryConvertCachedBinary()
+            {
+                ExtensionObject first;
+                if (copy is ReadResponse { Results.Count: > 0, ResponseHeader.AdditionalHeader.IsNull: true } read)
+                {
+                    if (read.Results.Count > Options.MaxBodiesPerDelivery ||
+                        !read.Results[0].WrappedValue.TryGetValue(out first) || !HasSingleWireType(read.Results, first))
+                    {
+                        return false;
+                    }
+                }
+                else if (copy is not CallMethodResult { OutputArguments.Count: 1 } root ||
+                    !root.OutputArguments[0].TryGetValue(out first))
+                {
+                    return false;
+                }
+                if (first.RetainedEnvelopeEncoding != EncodingType.Binary ||
+                    first.Encoding != ExtensionObjectEncoding.Binary ||
+                    !ReferenceEquals(first.CapturePolicy, Origin) || MaxNestingLevels < 2)
+                {
+                    return false;
+                }
+                int index = 0;
+                try
+                {
+                    CheckDeadline();
+                    LazyTypeCache cache = GetCache();
+                    IServiceMessageContext? image = cache.FindCached(first.TypeId, EncodingType.Binary);
+                    if (image == null)
+                    {
+                        return false;
+                    }
+                    converting = true;
+                    if (copy is ReadResponse response)
+                    {
+                        // Build private results without allocating a discovery batch or paths on a hit.
+                        var values = new DataValue[response.Results.Count];
+                        for (; index < values.Length; index++)
+                        {
+                            DataValue value = response.Results[index];
+                            ExtensionObject typed = DecodeCached(value.WrappedValue.GetExtensionObject(), cache, image);
+                            values[index] = value.WithWrappedValue(Variant.From(typed));
+                        }
+                        response.Results = ArrayOf.Wrapped(values);
+                    }
+                    else
+                    {
+                        // ResolveAsync uses a one-element container for its root.
+                        ((CallMethodResult)copy).OutputArguments = [Variant.From(DecodeCached(first, cache, image))];
+                    }
+                    return true;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    walker.Paths.Add(copy is ReadResponse
+                        ? $"ReadResponse.Results[{index}].Body" : "CallMethodResult.OutputArguments[0].Body");
+                    throw;
+                }
+            }
+
+            ExtensionObject DecodeCached(ExtensionObject value, LazyTypeCache cache, IServiceMessageContext image)
+            {
+                CheckDeadline();
+                walker.Budget.Charge();
+                if (!value.TryDecodeRetained(image, out IEncodeable? decoded, walker.Budget))
+                {
+                    throw new ServiceResultException(StatusCodes.BadDecodingError,
+                        "Could not decode the retained binary value.");
+                }
+                ValidateSource(this, cache);
+                return new ExtensionObject(value.TypeId, decoded);
             }
 
             TimeSpan CheckDeadline()
@@ -417,19 +497,35 @@ namespace Opc.Ua.Client
             }
         }
 
-        private static bool HasSingleWireType(List<ExtensionObject> bodies)
+        private static bool HasSingleWireType(ArrayOf<DataValue> results, ExtensionObject first)
         {
-            ExtensionObject first = bodies[0];
-            for (int i = 1; i < bodies.Count; i++)
+            for (int i = 1; i < results.Count; i++)
             {
-                ExtensionObject next = bodies[i];
-                if (!ReferenceEquals(first.CapturePolicy, next.CapturePolicy) || first.TypeId != next.TypeId ||
-                    first.Encoding != next.Encoding || first.RetainedEnvelopeEncoding != next.RetainedEnvelopeEncoding)
+                if (!results[i].WrappedValue.TryGetValue(out ExtensionObject next) || !SameWireType(first, next))
                 {
                     return false;
                 }
             }
             return true;
+        }
+
+        private static bool HasSingleWireType(List<ExtensionObject> bodies)
+        {
+            ExtensionObject first = bodies[0];
+            for (int i = 1; i < bodies.Count; i++)
+            {
+                if (!SameWireType(first, bodies[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool SameWireType(ExtensionObject first, ExtensionObject next)
+        {
+            return ReferenceEquals(first.CapturePolicy, next.CapturePolicy) && first.TypeId == next.TypeId &&
+                first.Encoding == next.Encoding && first.RetainedEnvelopeEncoding == next.RetainedEnvelopeEncoding;
         }
 
         private (ComplexTypeCoordinator Owner, EncodingType Encoding) GetSource(ExtensionObject body)

@@ -612,8 +612,14 @@ fails rather than silently discarding a possible default instance. Eager decodin
 | `TypeIdleTimeout` | 5 minutes | Sliding expiry for roots not used again. |
 | `MaxCachedTypes` | `null` | Optional capacity. Set it to bound retained registrations independently of time. |
 
-Cache hits avoid network I/O, not decoding. Each `ResolveAsync` returns a fresh instance. Concurrent callers share
-metadata requests, not mutable values. Cancelling a waiter does not cancel another caller's discovery. A closure
+The client reuses a registered codec from the first read and a discovered codec while it stays cached.
+Neither case requires a Browse, a metadata Read or a new type builder to decode that type. A nested value
+can still introduce a different, unknown type. Monitored-item prefetch can also read the variable's `DataType`
+attribute to find out which type it declares.
+
+The cache holds **definitions, not values**. Each read can return different bytes. Each `ResolveAsync` returns
+a fresh instance. Concurrent callers share metadata requests, not mutable values. Cancelling a waiter does
+not cancel another caller's discovery. A closure
 larger than the cache can be decoded from a temporary image if it fits `MaxTypesPerLoad`. The default builder
 uses runtime structures and works without dynamic code. Evicting a registration cannot unload an individual CLR
 type created by a custom Reflection.Emit builder.
@@ -640,24 +646,27 @@ CPU is client process time; bytes are managed allocations, not retained memory.
 
 | Delivery | Fresh CPU (ms) | Fresh elapsed (ms) | Fresh bytes | Warm CPU (us) | Warm elapsed (us) | Warm bytes |
 |---|---:|---:|---:|---:|---:|---:|
-| Full | 15.95 | 15.54 | 3,981,078 | 63.44 | 64.27 | 1,912 |
-| Materialized | 7.28 | 5.31 | 692,825 | 70.48 | 68.92 | 4,672 |
-| Explicit, receive without resolving | 5.83 | 4.70 | 281,885 | 64.54 | 66.47 | 2,200 |
-| Explicit, resolve every read | 7.28 | 5.21 | 692,644 | 66.45 | 69.21 | 4,616 |
+| Full | 17.04 | 17.10 | 3,973,854 | 69.64 | 73.21 | 1,912 |
+| Materialized | 7.44 | 5.90 | 692,001 | 74.57 | 78.14 | 3,920 |
+| Explicit, receive without resolving | 5.41 | 4.55 | 281,714 | 72.72 | 76.73 | 2,200 |
+| Explicit, resolve every read | 7.19 | 5.54 | 691,799 | 72.65 | 79.22 | 3,840 |
 
-In this example, Materialized allocates 83% less than full loading on the first cycle but about
-2.4 times as much per warm read. The allocation advantage disappears after roughly 1,190 more typed
-reads. Explicit without resolution saves 93% of first-cycle allocations. The median warm working set
-is 86-91 MiB across modes, so these allocation savings do not translate into comparable savings in
-resident memory. Use your own workload and expected session lifetime to choose a mode.
+Materialized saves 83% of first-cycle allocations by skipping unused definitions. On a warm read, full
+loading decodes the new value directly from the response. Materialized first retains the encoded body,
+then decodes it into a private result so a codec failure leaves the original response available. Matching
+binary results share a cache lookup and reuse the thread's decoder, but each still needs its own value.
+Explicit avoids conversion only if the application does not resolve the body.
 
-For a client that mostly reads **already registered types**, prefer full or manual loading. With
-`--scenario read --node-type structure --nodes 10 --sessions 1`, ten `BuildInfo` values in one request
-allocate 2,119 bytes with full loading, 5,709 with Explicit and 15,465 with Materialized.
-Median client CPU per request is 70.69 microseconds with full loading, 79.19 with Explicit and
-81.55 with Materialized.
-Materialized retains the encoded bodies and decodes them after receipt to preserve the whole response
-if a codec fails. It shares one lookup for matching bodies but still creates separate application values.
+For this workload, Materialized saves 3,281,853 bytes on the first cycle and costs 2,008 extra bytes per
+subsequent read. That cancels out after about 1,630 more reads. This estimates cumulative allocation,
+not elapsed time or live memory. The median warm working set is 87-91 MiB across modes. Explicit without
+resolution saves 93% of first-cycle allocations but does not give the application a typed value.
+
+If all required codecs are **already registered**, leave lazy discovery off. No full load is needed.
+With `--scenario read --node-type structure --nodes 10 --sessions 1`, ten registered `BuildInfo` values
+in one request cost 2,119 bytes and 69.61 microseconds of client CPU with full loading, 5,706 bytes and
+74.56 microseconds with Explicit (receipt only), and 10,802 bytes and 84.07 microseconds with Materialized.
+This control measures the cost of retaining and delivering values without a type discovery miss.
 
 ### Implementation map
 

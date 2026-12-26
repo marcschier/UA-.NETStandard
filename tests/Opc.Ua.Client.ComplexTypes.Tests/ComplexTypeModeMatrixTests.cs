@@ -287,6 +287,83 @@ namespace Opc.Ua.Client.ComplexTypes.Tests
         }
 
         /// <summary>
+        /// Neither a registered codec nor a warm discovered codec should require another metadata request.
+        /// </summary>
+        [TestCase(ComplexTypeDelivery.Materialized, true)]
+        [TestCase(ComplexTypeDelivery.Materialized, false)]
+        [TestCase(ComplexTypeDelivery.Explicit, true)]
+        [TestCase(ComplexTypeDelivery.Explicit, false)]
+        [CancelAfter(60_000)]
+        public async Task RepeatedVectorReadsReuseTheCodecAsync(
+            ComplexTypeDelivery delivery, bool registered, CancellationToken ct)
+        {
+            using var bridge = new BinaryBridge(m_host.Server, m_endpoint);
+            using HttpsTransportChannel channel = await OpenChannelAsync(bridge, ct).ConfigureAwait(false);
+            int builds = 0;
+            var factory = new DefaultSessionFactory(m_telemetry)
+            {
+                LazyComplexTypes = new LazyComplexTypeOptions
+                {
+                    Delivery = delivery,
+                    TypeBuilderFactory = () =>
+                    {
+                        Interlocked.Increment(ref builds);
+                        return new DefaultComplexTypeFactory();
+                    }
+                }
+            };
+            await using ISession session = factory.Create(channel, m_client.Config,
+                new ConfiguredEndpoint(null, m_endpoint, channel.EndpointConfiguration));
+            if (registered)
+            {
+                session.Factory.Builder.AddEncodeableType<TestData.Vector>().Commit();
+            }
+            await session.OpenAsync(delivery.ToString(), 60_000, new UserIdentity(), default, false, ct)
+                .ConfigureAwait(false);
+            NodeId id = ExpandedNodeId.ToNodeId(Nodes.Data_Static_Structure_VectorStructure, session.NamespaceUris);
+            bridge.ApplicationNodes = [id];
+            Assert.That(builds, Is.Zero);
+            IEncodeable? previous = null;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                int reads = bridge.Reads;
+                int metadataReads = bridge.MetadataReads;
+                int browses = bridge.Browses;
+                int before = builds;
+                DataValue value = await session.ReadValueAsync(id, ct).ConfigureAwait(false);
+                ExtensionObject body = value.WrappedValue.GetExtensionObject();
+                if (delivery == ComplexTypeDelivery.Explicit)
+                {
+                    Assert.That(body.TryGetAsBinary(out _), Is.True);
+                    Assert.That(bridge.MetadataReads, Is.EqualTo(metadataReads));
+                    Assert.That(bridge.Browses, Is.EqualTo(browses));
+                    body = await body.ResolveAsync(ct).ConfigureAwait(false);
+                }
+                IEncodeable decoded = Decoded(body, delivery.ToString());
+                Assert.That(bridge.Reads, Is.EqualTo(reads + 1));
+                Assert.That(decoded.TypeId, Is.EqualTo(ModelTypes.Vector));
+                if (registered)
+                {
+                    Assert.That(decoded, Is.InstanceOf<TestData.Vector>());
+                }
+                Assert.That(decoded, Is.Not.SameAs(previous));
+                previous = decoded;
+                if (registered || pass != 0)
+                {
+                    Assert.That(bridge.MetadataReads, Is.EqualTo(metadataReads));
+                    Assert.That(bridge.Browses, Is.EqualTo(browses));
+                    Assert.That(builds, Is.EqualTo(before));
+                }
+                else
+                {
+                    Assert.That(bridge.MetadataReads, Is.GreaterThan(metadataReads));
+                    Assert.That(bridge.Browses, Is.GreaterThan(browses));
+                    Assert.That(builds, Is.GreaterThan(before));
+                }
+            }
+        }
+
+        /// <summary>
         /// A newly registered vector codec handles the next read or explicit resolution without changing raw data.
         /// </summary>
         [TestCase(ComplexTypeDelivery.Materialized)]
@@ -1064,6 +1141,10 @@ namespace Opc.Ua.Client.ComplexTypes.Tests
             /// </summary>
             public int Reads => Volatile.Read(ref m_reads);
             /// <summary>
+            /// Gets attribute reads issued by type discovery, excluding value reads such as keep-alive.
+            /// </summary>
+            public int MetadataReads => Volatile.Read(ref m_metadataReads);
+            /// <summary>
             /// Gets the combined number of Browse and BrowseNext requests.
             /// </summary>
             public int Browses => Volatile.Read(ref m_browses);
@@ -1096,6 +1177,11 @@ namespace Opc.Ua.Client.ComplexTypes.Tests
                 if (service is CreateSessionRequest)
                 {
                     SessionCreated = true;
+                }
+                if (service is ReadRequest attributes &&
+                    attributes.NodesToRead.Contains(item => item.AttributeId != Attributes.Value))
+                {
+                    Interlocked.Increment(ref m_metadataReads);
                 }
                 if (service is ReadRequest { TimestampsToReturn: TimestampsToReturn.Both } values &&
                     (ApplicationNodes.IsEmpty || values.NodesToRead.Contains(
@@ -1156,6 +1242,8 @@ namespace Opc.Ua.Client.ComplexTypes.Tests
             /// Count of matching read requests received by the handler.
             /// </summary>
             private int m_reads;
+            /// <summary>Count of metadata reads.</summary>
+            private int m_metadataReads;
             /// <summary>
             /// Count of initial and continuation browse requests.
             /// </summary>

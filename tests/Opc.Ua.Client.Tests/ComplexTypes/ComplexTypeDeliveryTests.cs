@@ -169,6 +169,47 @@ namespace Opc.Ua.Client.Tests.ComplexTypes
         }
 
         /// <summary>
+        /// Cancellation before lookup and a later codec failure both identify the unconverted result.
+        /// </summary>
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task CachedBinaryReadFailureRetainsEveryOriginalAndTheFailingIndexAsync(bool cancelled)
+        {
+            await using SessionMock session = SessionMock.Create();
+            session.SetConnected();
+            await using var owner = new ComplexTypeCoordinator(session, s_materialized, TimeProvider.System);
+            var good = new BuildInfo { ProductName = "first" };
+            var response = new ReadResponse
+            {
+                Results =
+                [
+                    new DataValue(new ExtensionObject(good)),
+                    new DataValue(new ExtensionObject(good.BinaryEncodingId, ByteString.From(1)))
+                ]
+            };
+            using var encoder = new BinaryEncoder(owner.Source);
+            response.Encode(encoder);
+            using var decoder = new BinaryDecoder(encoder.CloseAndReturnBuffer()!, owner.Origin.Create(owner.Source));
+            var received = new ReadResponse();
+            received.Decode(decoder);
+
+            var token = new CancellationToken(cancelled);
+            ComplexTypeDeliveryException? failure = await Assert.ThrowsAsync<ComplexTypeDeliveryException>(
+                async () => await owner.DeliverAsync(received, token).ConfigureAwait(false))
+                .ConfigureAwait(false);
+            Assert.That(failure!.Response, Is.SameAs(received));
+            Assert.That(failure.Paths[0], Does.Contain(cancelled ? "Results[0]" : "Results[1]"));
+            if (cancelled)
+            {
+                Assert.That(failure.StatusCode, Is.EqualTo(StatusCodes.BadRequestCancelledByClient));
+            }
+            Assert.That(received.Results[0].WrappedValue.GetExtensionObject().TryGetAsBinary(out _), Is.True);
+            Assert.That(received.Results[1].WrappedValue.GetExtensionObject().TryGetAsBinary(out _), Is.True);
+            session.Channel.Verify(c => c.SendRequestAsync(
+                It.IsAny<IServiceRequest>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+
+        /// <summary>
         /// The generated event readers distinguish retained fields from absent optional fields.
         /// </summary>
         [Test]
