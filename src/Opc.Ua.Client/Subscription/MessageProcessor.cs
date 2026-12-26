@@ -1266,12 +1266,7 @@ namespace Opc.Ua.Client.Subscriptions
                     return;
                 }
                 uint oldest = GetOldestPendingSequenceNumber();
-                if (m_delivery != null && IsNewerSequenceNumber(oldest, m_keepAliveGapEnd))
-                {
-                    // Like a keep-alive, the first buffered successor proves the entire preceding
-                    // range was sent. Late originals may change the oldest entry during activation.
-                    m_keepAliveGapEnd = oldest;
-                }
+                RememberBufferedGapEnd(oldest);
                 await RepublishConsecutiveAsync(oldest, GetKnownAvailableSequenceNumbers(), ct)
                     .ConfigureAwait(false);
                 await DrainPendingMessagesAsync(
@@ -1560,6 +1555,7 @@ namespace Opc.Ua.Client.Subscriptions
                     // availability is still consulted when the gap times out.
                     return;
                 }
+
                 uint sequenceNumber = availableSequenceNumbers[i];
                 uint offset = unchecked(sequenceNumber - previousSequenceNumber);
                 if (previousSequenceNumber == 0
@@ -1568,6 +1564,16 @@ namespace Opc.Ua.Client.Subscriptions
                 {
                     m_gapAvailableSequenceNumbers.Add(sequenceNumber);
                 }
+            }
+        }
+
+        private void RememberBufferedGapEnd(uint oldest)
+        {
+            // A delayed keep-alive can start recovery before reorder grace expires. Preserve
+            // the range already proven by buffered data before a late original changes its head.
+            if (m_delivery != null && IsNewerSequenceNumber(oldest, m_keepAliveGapEnd))
+            {
+                m_keepAliveGapEnd = oldest;
             }
         }
 
@@ -1780,6 +1786,10 @@ namespace Opc.Ua.Client.Subscriptions
                 return;
             }
             AccountMissingMessages(prevDataSeq, keepAliveSeqNum, nextReceived: false);
+            if (m_pendingMessages.Count != 0)
+            {
+                RememberBufferedGapEnd(GetOldestPendingSequenceNumber());
+            }
 
             // Recover strictly in sequence order and advance the data gate
             // only over what was actually delivered. Stop at the first hole:
@@ -2631,11 +2641,14 @@ namespace Opc.Ua.Client.Subscriptions
                     m_gapTail = null;
                     uint firstMissing = GetNextSequenceNumber(LastDataSequenceNumberProcessed);
                     if (m_retiredSequence == 0 && LastDataSequenceNumberProcessed != 0 &&
-                        m_keepAliveGapEnd != 0 && IsNewerSequenceNumber(m_keepAliveGapEnd, firstMissing) &&
-                        !availableSequenceNumbers!.Contains(firstMissing))
+                        m_keepAliveGapEnd != 0 && IsNewerSequenceNumber(m_keepAliveGapEnd, firstMissing))
                     {
-                        // The keep-alive can prove a gap even when no copy was available to request.
-                        m_unavailableGap = firstMissing;
+                        // The proven interval includes later holes even when its first slot is advertised.
+                        transfer = transfer with { GapSequence = firstMissing };
+                        if (!availableSequenceNumbers!.Contains(firstMissing))
+                        {
+                            m_unavailableGap = firstMissing;
+                        }
                     }
                     if (m_unavailableGap != 0)
                     {
@@ -2805,12 +2818,10 @@ namespace Opc.Ua.Client.Subscriptions
                     {
                         break;
                     }
-                    uint expected = GetNextSequenceNumber(LastDataSequenceNumberProcessed);
-                    if (LastDataSequenceNumberProcessed != 0 && IsNewerSequenceNumber(sequenceNumber, expected) &&
-                        (m_unavailableGap == expected || IsOrdinaryGap(expected)))
+                    if (HasMissingPredecessor(sequenceNumber))
                     {
                         // More than one consecutive original can be absent from the replacement list.
-                        m_unavailableGap = expected;
+                        m_unavailableGap = GetNextSequenceNumber(LastDataSequenceNumberProcessed);
                         HoldGapTail(advertisedIndex);
                         break;
                     }
@@ -2944,6 +2955,14 @@ namespace Opc.Ua.Client.Subscriptions
                         IsNewerSequenceNumber(ordinaryGapEnd, number));
                 }
 
+                bool HasMissingPredecessor(uint successor)
+                {
+                    uint previous = LastDataSequenceNumberProcessed;
+                    uint expected = GetNextSequenceNumber(previous);
+                    return previous != 0 && IsNewerSequenceNumber(successor, expected) &&
+                        (m_unavailableGap == expected || IsOrdinaryGap(expected));
+                }
+
                 void HoldGapTail(int start)
                 {
                     if (start < advertised.Length)
@@ -3004,7 +3023,8 @@ namespace Opc.Ua.Client.Subscriptions
                                 next = number;
                             }
                         }
-                        if (next == successor || !originals.Remove(next, out IncomingMessage queued))
+                        if (next == successor || HasMissingPredecessor(next) ||
+                            !originals.Remove(next, out IncomingMessage queued))
                         {
                             return;
                         }

@@ -2467,6 +2467,52 @@ namespace Opc.Ua.Client.Subscriptions
         }
 
         /// <summary>
+        /// Recovering the first slot from the server or an early original cannot erase the following hole.
+        /// </summary>
+        [TestCase(false)]
+        [TestCase(true)]
+        [CancelAfter(10_000)]
+        public async Task BufferedGapSurvivesEarlyKeepAliveAndPartialTransferAsync(bool early, CancellationToken ct)
+        {
+            var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
+            var clock = new FakeTimeProvider();
+            await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
+                clock, delivery) { Id = 50 };
+            SetupRepublish();
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(4), [4], []).ConfigureAwait(false);
+            await WaitForMissingCountAsync(sut, 2).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 2).ConfigureAwait(false);
+            if (early)
+            {
+                SetupRepublishFailingFirst(2, 1);
+                await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 3 }, [2], [])
+                    .ConfigureAwait(false);
+                await sut.KeepAliveNotificationReceived.WaitAsync(ct).ConfigureAwait(false);
+                delivery.NotificationRecoveryInProgress = true;
+                await sut.RecoverTransferredMessagesAsync([3, 4], ct).ConfigureAwait(false);
+                await sut.OnPublishReceivedAsync(BuildDataChangeMessage(2), [], []).ConfigureAwait(false);
+                await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
+                SetupRepublishFailingFirst(3, 1, unavailable: true);
+                delivery.NotificationRecoveryInProgress = false;
+                sut.RecoverAfterReactivation();
+            }
+            else
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(150));
+                await WaitForKeepAliveBarrierAsync(sut, 2).ConfigureAwait(false);
+                await WaitForKeepAliveBarrierAsync(sut, 2).ConfigureAwait(false);
+                await sut.RecoverTransferredMessagesAsync([2, 4], ct).ConfigureAwait(false);
+            }
+            await WaitForKeepAliveBarrierAsync(sut, 4).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2 }));
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(3), [], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(4).WaitAsync(ct).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3, 4 }));
+        }
+
+        /// <summary>
         /// Expiring an unavailable predecessor must not skip the first transient failure in the held tail.
         /// </summary>
         [Test]
