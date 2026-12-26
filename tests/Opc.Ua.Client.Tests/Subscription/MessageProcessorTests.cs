@@ -2410,6 +2410,47 @@ namespace Opc.Ua.Client.Subscriptions
         }
 
         /// <summary>
+        /// A transfer omitting the first gap must not discard later in-flight originals in the same gap.
+        /// </summary>
+        [TestCase(false)]
+        [TestCase(true)]
+        [CancelAfter(10_000)]
+        public async Task OmittedFirstGapRetainsTheOrdinaryIntervalAsync(bool buffered, CancellationToken ct)
+        {
+            var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
+            var clock = new FakeTimeProvider();
+            await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
+                clock, delivery) { Id = 50 };
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+            if (buffered)
+            {
+                var failed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                SetupRepublishFailingFirst(2, 1, onLastFailure: () => failed.TrySetResult(true));
+                await sut.OnPublishReceivedAsync(BuildDataChangeMessage(4), [2, 3, 4], []).ConfigureAwait(false);
+                await WaitForMissingCountAsync(sut, 2).ConfigureAwait(false);
+                clock.Advance(TimeSpan.FromMilliseconds(150));
+                await failed.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 5 }, [3, 4], [])
+                    .ConfigureAwait(false);
+                await sut.KeepAliveNotificationReceived.WaitAsync(ct).ConfigureAwait(false);
+            }
+            var missing = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            SetupRepublishFailingFirst(3, 1, unavailable: true, onLastFailure: () => missing.TrySetResult(true));
+            await sut.RecoverTransferredMessagesAsync([3, 4], ct).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1 }));
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(2), [], []).ConfigureAwait(false);
+            await missing.Task.WaitAsync(ct).ConfigureAwait(false);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(3), [], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(4).WaitAsync(ct).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3, 4 }));
+        }
+
+        /// <summary>
         /// Expiring an unavailable predecessor must not skip the first transient failure in the held tail.
         /// </summary>
         [Test]

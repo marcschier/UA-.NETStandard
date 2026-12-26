@@ -2623,6 +2623,14 @@ namespace Opc.Ua.Client.Subscriptions
                 {
                     // A real transfer supersedes a previously held list. Readiness supplies no list.
                     m_gapTail = null;
+                    uint firstMissing = GetNextSequenceNumber(LastDataSequenceNumberProcessed);
+                    if (m_retiredSequence == 0 && LastDataSequenceNumberProcessed != 0 &&
+                        m_keepAliveGapEnd != 0 && IsNewerSequenceNumber(m_keepAliveGapEnd, firstMissing) &&
+                        !availableSequenceNumbers!.Contains(firstMissing))
+                    {
+                        // The keep-alive can prove a gap even when no copy was available to request.
+                        m_unavailableGap = firstMissing;
+                    }
                     if (m_unavailableGap != 0)
                     {
                         transfer = transfer with { GapSequence = m_unavailableGap };
@@ -2673,9 +2681,19 @@ namespace Opc.Ua.Client.Subscriptions
                     return;
                 }
                 uint previousDataSequenceNumber = LastDataSequenceNumberProcessed;
+                uint retiredAtStart = m_retiredSequence;
                 // Merge local originals through the last advertised or interrupted sequence
                 // before advancing the gate, even when the server no longer holds a copy.
                 RemoveStalePendingMessages();
+                uint ordinaryGapEnd = m_keepAliveGapEnd;
+                if (m_pendingMessages.Count != 0)
+                {
+                    uint firstBuffered = GetOldestPendingSequenceNumber();
+                    if (IsNewerSequenceNumber(firstBuffered, ordinaryGapEnd))
+                    {
+                        ordinaryGapEnd = firstBuffered;
+                    }
+                }
                 if (isRetry && transfer.GapSequence != 0 && m_keepAliveGapEnd != 0)
                 {
                     // Include consecutive keep-alive candidates in this walk. Each one gets the
@@ -2913,9 +2931,9 @@ namespace Opc.Ua.Client.Subscriptions
 
                 bool IsOrdinaryGap(uint number)
                 {
-                    return transfer.GapSequence == number || (transfer.GapSequence != 0 && m_keepAliveGapEnd != 0 &&
+                    return transfer.GapSequence == number || (transfer.GapSequence != 0 && ordinaryGapEnd != 0 &&
                         IsNewerSequenceNumber(number, transfer.GapSequence) &&
-                        IsNewerSequenceNumber(m_keepAliveGapEnd, number));
+                        IsNewerSequenceNumber(ordinaryGapEnd, number));
                 }
 
                 void HoldGapTail(int start)
@@ -3032,14 +3050,17 @@ namespace Opc.Ua.Client.Subscriptions
                     // A reactivation does not supply a new list. Include a retired original that
                     // arrived after the server advertised the tail, without duplicating its first slot.
                     ReadOnlySpan<uint> tail = advertised.AsSpan(advertisedIndex);
-                    bool prepend = m_retiredSequence != 0 &&
+                    bool omitted = transfer.IsTransferSnapshot && retiredAtStart != 0 &&
+                        m_retiredSequence == retiredAtStart && !advertised.Contains(retiredAtStart);
+                    bool prepend = !omitted && m_retiredSequence != 0 &&
                         (tail.IsEmpty || HasRetiredPredecessor(tail[0]));
-                    if (prepend || !tail.IsEmpty)
+                    if (omitted || prepend || !tail.IsEmpty)
                     {
                         m_retryTransfer = new TransferRecovery(
                             prepend ? [m_retiredSequence, .. tail] : tail.ToArray(), generation,
-                            IsRetry: !waitForActivation && !prepend && RetryFailures(tail[0]) != 0)
+                            IsRetry: !waitForActivation && !prepend && !tail.IsEmpty && RetryFailures(tail[0]) != 0)
                         {
+                            IsTransferSnapshot = omitted,
                             GapSequence = !tail.IsEmpty && IsOrdinaryGap(tail[0]) ? tail[0] : transfer.GapSequence,
                             WaitForActivation = waitForActivation
                         };
