@@ -1185,6 +1185,8 @@ namespace Opc.Ua.Client.Subscriptions
             RemoveStalePendingMessages();
             while (LastDataSequenceNumberProcessed != 0 &&
                 !RecoveryPending &&
+                (m_gapTail == null || (m_unavailableGap != 0 &&
+                    IsNewerSequenceNumber(m_unavailableGap, LastDataSequenceNumberProcessed))) &&
                 TryTakePending(
                     GetNextSequenceNumber(LastDataSequenceNumberProcessed),
                     out IncomingMessage pending))
@@ -1201,7 +1203,7 @@ namespace Opc.Ua.Client.Subscriptions
         /// </summary>
         private async Task HandleGapDeadlineAsync(CancellationToken ct)
         {
-            if (RecoveryPending)
+            if (RecoveryPending || (m_gapTail != null && m_unavailableGap == 0))
             {
                 return;
             }
@@ -1217,7 +1219,7 @@ namespace Opc.Ua.Client.Subscriptions
                 // it. Buffered messages behind further holes can keep the buffer at
                 // its limit, so skip on before the next message is admitted.
                 int pending = m_pendingMessages.Count;
-                while (IsPendingBufferFull && HasUnresolvedGap)
+                while (IsPendingBufferFull && HasUnresolvedGap && m_gapTail == null)
                 {
                     await SkipExpiredGapAsync(ct).ConfigureAwait(false);
                     int remaining = m_pendingMessages.Count;
@@ -1324,6 +1326,12 @@ namespace Opc.Ua.Client.Subscriptions
                     }
                 }
                 uint firstMissing = GetNextSequenceNumber(LastDataSequenceNumberProcessed);
+                if (m_gapTail != null && m_unavailableGap != 0)
+                {
+                    // Only expire the blocking gap. The retained walk owns all its successors,
+                    // including buffered originals, and must run before any later data is released.
+                    gapEnd = GetNextSequenceNumber(m_unavailableGap);
+                }
                 Logger.SubscriptionGapRecoveryTimedOut(
                     Id,
                     firstMissing,
@@ -1938,7 +1946,10 @@ namespace Opc.Ua.Client.Subscriptions
                 // One reserved wake-up and the latest availability snapshot suffice even
                 // when a second recovery happens while discovery is still pending.
                 ct.ThrowIfCancellationRequested();
-                var transfer = new TransferRecovery([.. availableSequenceNumbers], MessageGeneration);
+                var transfer = new TransferRecovery([.. availableSequenceNumbers], MessageGeneration)
+                {
+                    IsTransferSnapshot = true
+                };
                 if (Interlocked.Exchange(ref m_transfer, transfer) == null &&
                     !m_messages.TryWrite(IncomingMessage.TransferMarker()))
                 {
@@ -2602,19 +2613,20 @@ namespace Opc.Ua.Client.Subscriptions
                 }
                 if (availableSequenceNumbers != null && m_retryTransfer is { GapSequence: not 0 } gap)
                 {
-                    if (availableSequenceNumbers.Contains(gap.GapSequence))
-                    {
-                        transfer = transfer with { GapSequence = gap.GapSequence };
-                    }
-                    else
+                    transfer = transfer with { GapSequence = gap.GapSequence };
+                    if (!availableSequenceNumbers.Contains(gap.GapSequence))
                     {
                         m_unavailableGap = gap.GapSequence;
                     }
                 }
-                if (availableSequenceNumbers != null && !isRetry)
+                if (transfer.IsTransferSnapshot)
                 {
                     // A real transfer supersedes a previously held list. Readiness supplies no list.
                     m_gapTail = null;
+                    if (m_unavailableGap != 0)
+                    {
+                        transfer = transfer with { GapSequence = m_unavailableGap };
+                    }
                 }
                 if (Volatile.Read(ref m_transfer) is TransferRecovery next)
                 {
@@ -2650,7 +2662,7 @@ namespace Opc.Ua.Client.Subscriptions
                 m_retryTransfer = null;
                 if (m_delivery != null && (reactivated || !isRetry))
                 {
-                    m_reactivated = reactivated;
+                    m_reactivated = reactivated && !transfer.IsTransferSnapshot;
                     Interlocked.Increment(ref m_recoveryEpoch);
                 }
                 BeginRecovery();
@@ -3147,6 +3159,11 @@ namespace Opc.Ua.Client.Subscriptions
 
         private sealed record TransferRecovery(IReadOnlyList<uint>? Available, long Generation, bool IsRetry = false)
         {
+            /// <summary>
+            /// The server supplied this authoritative list, even if a later readiness marker wakes the worker.
+            /// </summary>
+            public bool IsTransferSnapshot { get; init; }
+
             /// <summary>
             /// An ordinary gap keeps its original deadline when a retry reports the copy unavailable.
             /// </summary>

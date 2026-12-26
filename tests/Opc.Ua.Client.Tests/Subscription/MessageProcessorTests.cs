@@ -2375,16 +2375,18 @@ namespace Opc.Ua.Client.Subscriptions
         /// <summary>
         /// An unavailable gap delays but does not discard the remainder of a newer transfer list.
         /// </summary>
-        [TestCase(false)]
-        [TestCase(true)]
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
         [CancelAfter(10_000)]
-        public async Task GapRetainsFreshTransferTailUntilOriginalOrTimeoutAsync(bool late, CancellationToken ct)
+        public async Task GapRetainsFreshTransferTailUntilOriginalOrTimeoutAsync(
+            bool late, bool alreadyUnavailable, CancellationToken ct)
         {
             var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
             var clock = new FakeTimeProvider();
             await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
                 clock, delivery) { Id = 50 };
-            SetupRepublishFailingFirst(2, 1);
+            SetupRepublishFailingFirst(2, 1, alreadyUnavailable);
             await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
             await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
             await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 3 }, [2], [])
@@ -2405,6 +2407,36 @@ namespace Opc.Ua.Client.Subscriptions
             await m_completion.WaitForQueuedAckAsync(late ? 3 : 2).WaitAsync(ct).ConfigureAwait(false);
             Assert.That(sut.DataSequenceNumbers, Is.EqualTo(late ? new uint[] { 1, 2, 3 } : [1, 3]));
             m_mockServices.Verify(s => s.RepublishAsync(null, 50, 3, It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        /// <summary>
+        /// Expiring an unavailable predecessor must not skip the first transient failure in the held tail.
+        /// </summary>
+        [Test]
+        [CancelAfter(10_000)]
+        public async Task GapTimeoutLeavesBufferedSuccessorsToTheTransferWalkAsync(CancellationToken ct)
+        {
+            var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
+            var clock = new FakeTimeProvider();
+            await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
+                clock, delivery) { Id = 50 };
+            SetupRepublishFailingFirst(2, 1, unavailable: true);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+            await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 5 }, [2, 3, 4], [])
+                .ConfigureAwait(false);
+            await sut.KeepAliveNotificationReceived.WaitAsync(ct).ConfigureAwait(false);
+            var failed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            SetupRepublishFailingFirst(3, 1, onLastFailure: () => failed.TrySetResult(true));
+            await sut.RecoverTransferredMessagesAsync([2, 3, 4], ct).ConfigureAwait(false);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(4), [3, 4], []).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 5).ConfigureAwait(false);
+            clock.Advance(TimeSpan.FromSeconds(3));
+            await failed.Task.WaitAsync(ct).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 5).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(3).WaitAsync(ct).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 3, 4 }));
+            m_mockServices.Verify(s => s.RepublishAsync(null, 50, 4, It.IsAny<CancellationToken>()), Times.Never);
         }
 
         /// <summary>
@@ -2782,9 +2814,10 @@ namespace Opc.Ua.Client.Subscriptions
         /// <summary>
         /// Responses already queued during managed backoff cannot spend the replacement session's retry budget.
         /// </summary>
-        [Test]
+        [TestCase(false)]
+        [TestCase(true)]
         [CancelAfter(10_000)]
-        public async Task ManagedBackoffDefersRepublishUntilReadyAsync(CancellationToken ct)
+        public async Task ManagedBackoffDefersRepublishUntilReadyAsync(bool empty, CancellationToken ct)
         {
             NotificationMessage original = BuildDataChangeMessage(2);
             var failed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2808,7 +2841,7 @@ namespace Opc.Ua.Client.Subscriptions
             delivery.NotificationRecoveryInProgress = true;
             await sut.OnPublishReceivedAsync(original, [2], []).ConfigureAwait(false);
             await failed.Task.WaitAsync(ct).ConfigureAwait(false);
-            await sut.RecoverTransferredMessagesAsync([2, 3], ct).ConfigureAwait(false);
+            await sut.RecoverTransferredMessagesAsync(empty ? [] : [2, 3], ct).ConfigureAwait(false);
             for (uint sequence = 3; sequence <= 6; sequence++)
             {
                 await sut.OnPublishReceivedAsync(BuildDataChangeMessage(sequence), [2, sequence], [])
@@ -2819,9 +2852,10 @@ namespace Opc.Ua.Client.Subscriptions
             Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1 }));
             delivery.NotificationRecoveryInProgress = false;
             sut.RecoverAfterReactivation();
-            await m_completion.WaitForQueuedAckAsync(6).WaitAsync(ct).ConfigureAwait(false);
-            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3, 4, 5, 6 }));
-            m_mockServices.Verify(s => s.RepublishAsync(null, 50, 2, It.IsAny<CancellationToken>()), Times.Once);
+            await m_completion.WaitForQueuedAckAsync(empty ? 5 : 6).WaitAsync(ct).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(empty ? new uint[] { 1, 3, 4, 5, 6 } : [1, 2, 3, 4, 5, 6]));
+            m_mockServices.Verify(s => s.RepublishAsync(null, 50, 2, It.IsAny<CancellationToken>()),
+                empty ? Times.Never() : Times.Once());
         }
 
         /// <summary>
