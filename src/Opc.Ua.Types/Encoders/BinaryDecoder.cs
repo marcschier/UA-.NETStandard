@@ -1226,18 +1226,22 @@ namespace Opc.Ua
             {
                 return default;
             }
-            if (length > 0 && m_captureSpace.IsEmpty && m_captureSlotsLeft > 1)
+            if (length > m_captureSpace.Length && m_captureSlotsLeft > 1)
             {
-                // An array can contain just one opaque body among many primitives. Grow only
-                // after filling a block, not in proportion to the advertised result count.
-                int slots = Math.Min(m_captureSlotsLeft, m_captureBlockLimit / length);
-                int size = length * slots;
-                if (slots > 1 && size <= GetRemainingLength())
+                // A shorter body can leave a few unused bytes. Start a new block when the
+                // next body will not fit, without copying the slices already handed out.
+                int available = (int)Math.Min(m_captureBlockLimit, GetRemainingLength());
+                int slots = Math.Min(m_captureSlotsLeft, available / length);
+                if (slots > 1)
                 {
-                    m_captureSpace = new byte[size];
-                    m_captureSlotsLeft -= slots;
-                    m_captureBlockLimit = Math.Min(kMaxPreallocatedArrayBytes, 2 * m_captureBlockLimit);
+                    m_captureSpace = new byte[length * slots];
                 }
+            }
+            if (m_captureSlotsLeft > 0)
+            {
+                // Only observed bytes justify growth, including a large first body stored separately.
+                m_captureSlotsLeft--;
+                m_captureBlockLimit += Math.Min(length, kMaxPreallocatedArrayBytes - m_captureBlockLimit);
             }
             if (length == 0 || length > m_captureSpace.Length)
             {

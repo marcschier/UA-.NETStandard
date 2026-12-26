@@ -673,7 +673,7 @@ the same registered `BuildInfo` variable 1, 10 or 100 times. The client does not
 | Delivery | Bytes for 1 | Bytes for 10 | Bytes for 100 | CPU for 1 (us) | CPU for 10 (us) | CPU for 100 (us) |
 |---|---:|---:|---:|---:|---:|---:|
 | Full | 536 | 2,119 | 17,950 | 68.28 | 74.83 | 122.99 |
-| Materialized | 2,247 | 9,083 | 76,274 | 74.00 | 80.98 | 162.48 |
+| Materialized | 2,247 | 9,115 | 76,291 | 73.05 | 80.00 | 165.43 |
 | Explicit, receive without resolving | 1,607 | 5,709 | 46,733 | 70.19 | 73.47 | 119.41 |
 
 From 1 to 100 results, each additional value costs about 176 bytes with full loading, 748 bytes with
@@ -695,8 +695,8 @@ request across more results, but it does not eliminate the cost of retaining eac
    the original mapping and a weak reference to the session generation, not a connection.
    The synchronous decoder stores the type identifier, encoding and owned body in an `ExtensionObject`.
    For a buffered Materialized Read, the decoder can copy several binary bodies into disjoint slices of
-   an owned block. The first block is at most 512 bytes. Only filling a block raises the limit for the
-   next one, up to 16 KiB. Bodies that do not fit use separate storage. Explicit bodies stay independent
+   an owned block. The allocation limit starts at 512 bytes and grows with the bytes received, up to
+   16 KiB per block. Bodies that do not fit use separate storage. Explicit bodies stay independent
    so retaining one cannot keep the rest of the batch alive.
    Never make service requests inside an encoder or decoder. The receive loop must remain free to process
    the metadata response.

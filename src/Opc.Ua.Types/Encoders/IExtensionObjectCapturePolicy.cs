@@ -14,10 +14,10 @@ namespace Opc.Ua
         /// <summary>
         /// Sets the aggregate limit for the entire logical delivery.
         /// </summary>
-        internal CapturedBodyBudget(int maximum, bool batch = false)
+        internal CapturedBodyBudget(int maximum, int batchSize = 1)
         {
             m_maximum = maximum;
-            IsBatch = batch;
+            BeginReplayGroup(batchSize);
         }
 
         /// <summary>
@@ -29,6 +29,15 @@ namespace Opc.Ua
         /// A pristine context for this batch, never passed to a codec.
         /// </summary>
         internal ServiceMessageContext? ReplayTemplate { get; set; }
+
+        /// <summary>
+        /// Start a new factory image's batch without resetting the delivery's nested body counts.
+        /// </summary>
+        internal void BeginReplayGroup(int count)
+        {
+            ReplayTemplate = null;
+            IsBatch = count > 2;
+        }
 
         /// <summary>
         /// Records a nested body that must be decoded inline or exposed by the next visitor pass.
@@ -72,7 +81,6 @@ namespace Opc.Ua
                     "The codec did not expose all captured fields. Regenerate the type and its base visitors.");
             }
             m_pending = 0;
-            IsBatch = exposed > 2;
         }
 
         private static ServiceResultException LimitExceeded()

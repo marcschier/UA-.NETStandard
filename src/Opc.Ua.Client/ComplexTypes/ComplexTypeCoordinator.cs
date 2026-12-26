@@ -219,7 +219,7 @@ namespace Opc.Ua.Client
                     LazyTypeCache cache = GetCache();
                     if (cache.FindCached(first.TypeId, EncodingType.Binary) is { } image)
                     {
-                        budget = new CapturedBodyBudget(Options.MaxBodiesPerDelivery, batch: batch.Results.Count > 2);
+                        budget = new CapturedBodyBudget(Options.MaxBodiesPerDelivery, batch.Results.Count);
                         var values = new DataValue[batch.Results.Count];
                         bool leaf = true;
                         for (int i = 0; i < values.Length; i++)
@@ -405,8 +405,8 @@ namespace Opc.Ua.Client
                 {
                     return;
                 }
-                converting = true;
                 CheckDeadline(started, ct);
+                converting = true;
                 for (int round = firstRound; walker.Bodies.Count != 0; round++)
                 {
                     if (round >= MaxNestingLevels)
@@ -423,6 +423,7 @@ namespace Opc.Ua.Client
                         IServiceMessageContext image = cache.FindCached(body.TypeId, encoding) ??
                             await cache.EnsureAsync([body.TypeId], encoding, DiscoveryToken())
                                 .ConfigureAwait(false);
+                        walker.Budget.BeginReplayGroup(results.Length);
                         for (int i = 0; i < results.Length; i++)
                         {
                             CheckDeadline(started, ct);
@@ -440,6 +441,7 @@ namespace Opc.Ua.Client
                             LazyTypeCache cache = owner.GetCache();
                             IServiceMessageContext image = await cache
                                 .EnsureAsync(ids, group.Key.Encoding, DiscoveryToken()).ConfigureAwait(false);
+                            walker.Budget.BeginReplayGroup(group.Count());
                             foreach (int i in group)
                             {
                                 CheckDeadline(started, ct);

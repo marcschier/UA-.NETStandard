@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -108,6 +109,45 @@ namespace Opc.Ua.Types.Tests.Encoders
         }
 
         /// <summary>
+        /// Large initial bodies and small unused block tails must not force every later value
+        /// into a separate allocation.
+        /// </summary>
+        [TestCase(512, 512)]
+        [TestCase(128, 127)]
+        public void DenseReadContinuesSharingAfterTheFirstBlock(int firstLength, int nextLength)
+        {
+            ServiceMessageContext context = CreateContext();
+            var results = new DataValue[32];
+            for (int i = 0; i < results.Length; i++)
+            {
+                var payload = new byte[i == 0 ? firstLength : nextLength];
+                payload[0] = (byte)i;
+                results[i] = new DataValue(new ExtensionObject(
+                    new ExpandedNodeId(12345u), ByteString.From(payload)));
+            }
+            byte[] wire = Encode(EncodingType.Binary, context,
+                encoder => encoder.WriteDataValueArray("Results", results));
+            var capture = new ServiceMessageContext(context, context.Telemetry)
+            {
+                ExtensionObjectCapturePolicy = new Policy(),
+                BatchBinaryCaptures = true
+            };
+            using var decoder = new BinaryDecoder(wire, capture);
+            ArrayOf<DataValue> received = decoder.ReadDataValueArray("Results");
+            var buffers = new HashSet<byte[]>();
+            for (int i = 0; i < results.Length; i++)
+            {
+                Assert.That(received[i].WrappedValue.GetExtensionObject().TryGetAsBinary(out ByteString body),
+                    Is.True);
+                Assert.That(body.Length, Is.EqualTo(i == 0 ? firstLength : nextLength));
+                Assert.That(body.Span[0], Is.EqualTo((byte)i));
+                Assert.That(MemoryMarshal.TryGetArray(body.Memory, out ArraySegment<byte> storage), Is.True);
+                buffers.Add(storage.Array!);
+            }
+            Assert.That(buffers, Has.Count.LessThan(results.Length / 2));
+        }
+
+        /// <summary>
         /// A codec can replace its own mapping or change a limit. Neither may affect a sibling, and
         /// a stricter capture in the same delivery must not inherit the first body's limits.
         /// </summary>
@@ -143,7 +183,7 @@ namespace Opc.Ua.Types.Tests.Encoders
                 return value.Object;
             });
             context.Factory.Builder.AddEncodeableType(argument.BinaryEncodingId, codec.Object).Commit();
-            var budget = new CapturedBodyBudget(3, batch: true);
+            var budget = new CapturedBodyBudget(3, batchSize: 3);
             Assert.That(first.TryDecodeRetained(context, out IEncodeable? one, budget), Is.True);
             Assert.That(second.TryDecodeRetained(context, out IEncodeable? two, budget), Is.True);
             Assert.That(two, Is.Not.SameAs(one));
