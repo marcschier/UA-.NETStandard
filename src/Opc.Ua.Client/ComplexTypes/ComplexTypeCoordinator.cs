@@ -187,6 +187,7 @@ namespace Opc.Ua.Client
         internal async ValueTask<T> DeliverAsync<T>(T original, CancellationToken ct) where T : class, IEncodeable
         {
             ComplexValueWalker? walker = null;
+            CapturedBodyBudget? budget = null;
             int cachedIndex = -1;
             long started = 0;
             try
@@ -206,7 +207,6 @@ namespace Opc.Ua.Client
                 {
                     NotificationDelivery.DetachDeferredBodies(republish.NotificationMessage);
                 }
-                CapturedBodyBudget? budget = null;
                 T? copy = null;
                 if (original is ReadResponse batch && batch.GetType() == typeof(ReadResponse) &&
                     batch.ResponseHeader is { AdditionalHeader.IsNull: true } &&
@@ -258,7 +258,7 @@ namespace Opc.Ua.Client
                 ArrayOf<string> paths = ex is ServiceResultException { Result: NotificationConversionError error }
                     ? error.Paths : cachedIndex >= 0 ? [$"ReadResponse.Results[{cachedIndex}].Body"] :
                         walker == null ? [] : [.. walker.Paths];
-                if (cachedIndex >= 0)
+                if (cachedIndex >= 0 && budget != null)
                 {
                     RecordResolution(started);
                 }
@@ -489,7 +489,8 @@ namespace Opc.Ua.Client
         {
             return value.RetainedEnvelopeEncoding == EncodingType.Binary &&
                 value.Encoding == ExtensionObjectEncoding.Binary &&
-                ReferenceEquals(value.CapturePolicy, Origin) && MaxNestingLevels >= 2;
+                MaxNestingLevels >= 2 && value.CapturePolicy is ComplexValueOrigin origin &&
+                (ReferenceEquals(origin, Origin) || origin.BelongsTo(this));
         }
 
         private ExtensionObject DecodeCached(ExtensionObject value, LazyTypeCache cache, IServiceMessageContext image,

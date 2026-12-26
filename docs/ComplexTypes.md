@@ -648,10 +648,10 @@ CPU is client process time; bytes are managed allocations, not retained memory.
 
 | Delivery | Fresh CPU (ms) | Fresh elapsed (ms) | Fresh bytes | Warm CPU (us) | Warm elapsed (us) | Warm bytes |
 |---|---:|---:|---:|---:|---:|---:|
-| Full | 15.70 | 14.95 | 3,977,672 | 69.82 | 65.23 | 1,912 |
-| Materialized | 7.26 | 5.17 | 692,167 | 75.44 | 69.08 | 3,495 |
-| Explicit, receive without resolving | 5.31 | 4.13 | 281,703 | 70.77 | 66.82 | 2,200 |
-| Explicit, resolve every read | 6.79 | 5.17 | 692,007 | 74.70 | 69.69 | 3,191 |
+| Full | 14.66 | 14.89 | 3,972,330 | 69.94 | 64.86 | 1,912 |
+| Materialized | 6.92 | 5.13 | 686,716 | 74.20 | 66.89 | 3,495 |
+| Explicit, receive without resolving | 5.34 | 4.11 | 281,691 | 71.49 | 64.47 | 2,200 |
+| Explicit, resolve every read | 7.09 | 5.28 | 691,899 | 74.97 | 70.18 | 3,192 |
 
 Materialized saves 83% of first-cycle allocations by skipping unused definitions. On a warm read, full
 loading decodes the new value directly from the response. Materialized first retains the encoded body,
@@ -659,9 +659,9 @@ then decodes it into a private result so a codec failure leaves the original res
 binary results share a cache lookup and reuse the thread's decoder, but each still needs its own value.
 Explicit avoids conversion only if the application does not resolve the body.
 
-For this workload, Materialized saves 3,285,505 bytes on the first cycle and costs 1,583 extra bytes per
-subsequent read. That cancels out after about 2,075 more reads. This estimates cumulative allocation,
-not elapsed time or live memory. The median warm working set is 86-91 MiB across modes. Explicit without
+For this workload, Materialized saves 3,285,614 bytes on the first cycle and costs 1,583 extra bytes per
+subsequent read. That cancels out after about 2,076 more reads. This estimates cumulative allocation,
+not elapsed time or live memory. The median warm working set is 87-91 MiB across modes. Explicit without
 resolution saves 93% of first-cycle allocations but does not give the application a typed value.
 
 #### Example: registered BuildInfo values
@@ -672,11 +672,11 @@ the same registered `BuildInfo` variable 1, 10 or 100 times. The client does not
 
 | Delivery | Bytes for 1 | Bytes for 10 | Bytes for 100 | CPU for 1 (us) | CPU for 10 (us) | CPU for 100 (us) |
 |---|---:|---:|---:|---:|---:|---:|
-| Full | 536 | 2,119 | 17,950 | 67.18 | 73.96 | 122.58 |
-| Materialized | 2,246 | 9,057 | 76,171 | 70.45 | 83.31 | 163.63 |
-| Explicit, receive without resolving | 1,607 | 5,709 | 46,732 | 70.74 | 73.30 | 117.06 |
+| Full | 536 | 2,119 | 17,950 | 68.28 | 74.83 | 122.99 |
+| Materialized | 2,247 | 9,083 | 76,274 | 74.00 | 80.98 | 162.48 |
+| Explicit, receive without resolving | 1,607 | 5,709 | 46,733 | 70.19 | 73.47 | 119.41 |
 
-From 1 to 100 results, each additional value costs about 176 bytes with full loading, 747 bytes with
+From 1 to 100 results, each additional value costs about 176 bytes with full loading, 748 bytes with
 Materialized and 456 bytes with Explicit receipt. Increasing the batch size spreads the fixed cost of a
 request across more results, but it does not eliminate the cost of retaining each value.
 
@@ -695,9 +695,9 @@ request across more results, but it does not eliminate the cost of retaining eac
    the original mapping and a weak reference to the session generation, not a connection.
    The synchronous decoder stores the type identifier, encoding and owned body in an `ExtensionObject`.
    For a buffered Materialized Read, the decoder can copy several binary bodies into disjoint slices of
-   one owned block. The estimate uses the first body length and result count and must fit both the remaining
-   message and the 16 KiB preallocation limit. Larger or overflow bodies use separate storage. Explicit
-   bodies stay independent so retaining one cannot keep the rest of the batch alive.
+   an owned block. The first block is at most 512 bytes. Only filling a block raises the limit for the
+   next one, up to 16 KiB. Bodies that do not fit use separate storage. Explicit bodies stay independent
+   so retaining one cannot keep the rest of the batch alive.
    Never make service requests inside an encoder or decoder. The receive loop must remain free to process
    the metadata response.
 2. `ComplexTypeCoordinator` decodes matching cached binary results into a private result array. Each replay

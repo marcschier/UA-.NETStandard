@@ -170,6 +170,15 @@ namespace Opc.Ua.Client
         }
 
         /// <summary>
+        /// Checks an appended mapping snapshot against its original session generation.
+        /// </summary>
+        internal bool BelongsTo(ComplexTypeCoordinator owner)
+        {
+            return m_owner.TryGetTarget(out ComplexTypeCoordinator? current) &&
+                ReferenceEquals(current, owner) && Matches(owner.Source);
+        }
+
+        /// <summary>
         /// Returns the originating generation, never a replacement session.
         /// </summary>
         internal ComplexTypeCoordinator GetOwner()

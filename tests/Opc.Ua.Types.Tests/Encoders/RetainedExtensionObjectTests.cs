@@ -3,6 +3,7 @@
 
 using System;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using System.Xml;
@@ -74,6 +75,36 @@ namespace Opc.Ua.Types.Tests.Encoders
             policy.RejectWrites = true;
             Assert.Throws<ServiceResultException>(
                 () => Encode(encoding, eager, e => e.WriteExtensionObject("F", known)));
+        }
+
+        /// <summary>
+        /// A sparse response must not reserve a whole response's worth of opaque body storage.
+        /// </summary>
+        [Test]
+        public void SparseReadLimitsSpeculativeBodyStorage()
+        {
+            ServiceMessageContext context = CreateContext();
+            var bytes = ByteString.From(new byte[128]);
+            var results = new DataValue[128];
+            results[0] = new DataValue(new ExtensionObject(new ExpandedNodeId(12345u), bytes));
+            for (int i = 1; i < results.Length; i++)
+            {
+                results[i] = new DataValue(Variant.From(bytes));
+            }
+            byte[] wire = Encode(EncodingType.Binary, context,
+                encoder => encoder.WriteDataValueArray("Results", results));
+            var capture = new ServiceMessageContext(context, context.Telemetry)
+            {
+                ExtensionObjectCapturePolicy = new Policy(),
+                BatchBinaryCaptures = true
+            };
+            using var decoder = new BinaryDecoder(wire, capture);
+            ArrayOf<DataValue> received = decoder.ReadDataValueArray("Results");
+            Assert.That(received[0].WrappedValue.GetExtensionObject().TryGetAsBinary(out ByteString body), Is.True);
+            Assert.That(MemoryMarshal.TryGetArray(body.Memory, out ArraySegment<byte> storage), Is.True);
+            Assert.That(storage.Array, Has.Length.LessThanOrEqualTo(512));
+            Assert.That(body, Is.EqualTo(bytes));
+            Assert.That(received[127].WrappedValue, Is.EqualTo(Variant.From(bytes)));
         }
 
         /// <summary>

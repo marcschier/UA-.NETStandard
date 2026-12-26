@@ -1226,15 +1226,17 @@ namespace Opc.Ua
             {
                 return default;
             }
-            if (m_captureBatchSize > 1)
+            if (length > 0 && m_captureSpace.IsEmpty && m_captureSlotsLeft > 1)
             {
-                // Size one owned block from the first body. Do not trust a wire count to reserve
-                // more than the remaining input or the normal array preallocation limit.
-                long size = (long)length * m_captureBatchSize;
-                m_captureBatchSize = 1;
-                if (size > 0 && size <= kMaxPreallocatedArrayBytes && size <= GetRemainingLength())
+                // An array can contain just one opaque body among many primitives. Grow only
+                // after filling a block, not in proportion to the advertised result count.
+                int slots = Math.Min(m_captureSlotsLeft, m_captureBlockLimit / length);
+                int size = length * slots;
+                if (slots > 1 && size <= GetRemainingLength())
                 {
-                    m_captureSpace = new byte[(int)size];
+                    m_captureSpace = new byte[size];
+                    m_captureSlotsLeft -= slots;
+                    m_captureBlockLimit = Math.Min(kMaxPreallocatedArrayBytes, 2 * m_captureBlockLimit);
                 }
             }
             if (length == 0 || length > m_captureSpace.Length)
@@ -2036,7 +2038,7 @@ namespace Opc.Ua
         public ArrayOf<DataValue> ReadDataValueArray(string? fieldName)
         {
             return Context is ServiceMessageContext { BatchBinaryCaptures: true } &&
-                m_hasBuffer && m_captureBatchSize == 0 && fieldName == "Results"
+                m_hasBuffer && m_captureBlockLimit == 0 && fieldName == "Results"
                 ? ReadCapturedResults()
                 : ReadArray<DataValue, DataValueElementReader>(default);
         }
@@ -2049,14 +2051,16 @@ namespace Opc.Ua
             {
                 return default;
             }
-            m_captureBatchSize = length;
+            m_captureSlotsLeft = length;
+            m_captureBlockLimit = 512;
             try
             {
                 return ReadArrayElements<DataValue, DataValueElementReader>(length, reader);
             }
             finally
             {
-                m_captureBatchSize = 0;
+                m_captureSlotsLeft = 0;
+                m_captureBlockLimit = 0;
                 m_captureSpace = default;
             }
         }
@@ -4048,7 +4052,7 @@ namespace Opc.Ua
                 CheckNestingLevel(m_nestingLevel);
                 if (encoding == (byte)ExtensionObjectEncoding.Binary)
                 {
-                    ByteString bytes = m_captureBatchSize > 1 || !m_captureSpace.IsEmpty
+                    ByteString bytes = m_captureSlotsLeft > 1 || !m_captureSpace.IsEmpty
                         ? ReadBatchBody()
                         : ReadByteString(Context.MaxByteStringLength);
                     if (bytes.IsNull)
@@ -4372,7 +4376,8 @@ namespace Opc.Ua
         // being read, and the most bytes they may take per remaining message
         // byte, see ReadArrayElements.
         private long m_preallocatedBytes;
-        private int m_captureBatchSize;
+        private int m_captureSlotsLeft;
+        private int m_captureBlockLimit;
         private Memory<byte> m_captureSpace;
         private const int kMaxPreallocatedBytesPerRemainingByte = 8;
         private const int kMaxRetainedSegments = 256;

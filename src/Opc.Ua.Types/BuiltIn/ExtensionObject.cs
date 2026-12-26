@@ -1051,7 +1051,7 @@ namespace Opc.Ua
             int message = SmallerLimit(m_maxMessageSize, context.MaxMessageSize);
             int nesting = Math.Min(m_maxNesting, GetNestingLimit(context));
             int recoveries = Math.Min(m_maxRecoveries, context.MaxDecoderRecoveries);
-            if (budget?.ReplayTemplate is { } template &&
+            if (EnvelopeEncoding == EncodingType.Binary && budget?.ReplayTemplate is { } template &&
                 ReferenceEquals(template.Factory, context.Factory) &&
                 ReferenceEquals(template.NamespaceUris, context.NamespaceUris) &&
                 ReferenceEquals(template.ServerUris, context.ServerUris) &&
@@ -1076,7 +1076,7 @@ namespace Opc.Ua
                 CaptureBudget = budget,
                 IsRetainedDecode = true
             };
-            if (budget is { IsBatch: true, ReplayTemplate: null })
+            if (EnvelopeEncoding == EncodingType.Binary && budget is { IsBatch: true, ReplayTemplate: null })
             {
                 budget.ReplayTemplate = bounded;
                 return bounded.CopyForReplay();

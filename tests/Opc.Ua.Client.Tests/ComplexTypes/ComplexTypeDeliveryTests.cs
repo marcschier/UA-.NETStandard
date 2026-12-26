@@ -274,13 +274,19 @@ namespace Opc.Ua.Client.Tests.ComplexTypes
         /// <summary>
         /// Cancellation before lookup and a later codec failure both identify the unconverted result.
         /// </summary>
-        [TestCase(true)]
-        [TestCase(false)]
-        public async Task CachedBinaryReadFailureRetainsEveryOriginalAndTheFailingIndexAsync(bool cancelled)
+        [TestCase(true, false)]
+        [TestCase(false, false)]
+        [TestCase(false, true)]
+        public async Task CachedBinaryReadFailureRetainsEveryOriginalAndTheFailingIndexAsync(
+            bool cancelled, bool append)
         {
             await using SessionMock session = SessionMock.Create();
             session.SetConnected();
             await using var owner = new ComplexTypeCoordinator(session, s_materialized, TimeProvider.System);
+            if (append)
+            {
+                owner.Source.NamespaceUris.GetIndexOrAppend("urn:late:read");
+            }
             var good = new BuildInfo { ProductName = "first" };
             var response = new ReadResponse
             {

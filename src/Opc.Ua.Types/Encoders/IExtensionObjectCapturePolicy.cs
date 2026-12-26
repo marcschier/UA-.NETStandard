@@ -23,7 +23,7 @@ namespace Opc.Ua
         /// <summary>
         /// Whether multiple matching binary bodies are being replayed for this delivery.
         /// </summary>
-        internal bool IsBatch { get; }
+        internal bool IsBatch { get; private set; }
 
         /// <summary>
         /// A pristine context for this batch, never passed to a codec.
@@ -72,6 +72,7 @@ namespace Opc.Ua
                     "The codec did not expose all captured fields. Regenerate the type and its base visitors.");
             }
             m_pending = 0;
+            IsBatch = exposed > 2;
         }
 
         private static ServiceResultException LimitExceeded()
