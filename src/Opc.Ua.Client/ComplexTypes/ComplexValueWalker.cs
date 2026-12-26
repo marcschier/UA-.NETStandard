@@ -16,11 +16,11 @@ namespace Opc.Ua.Client
         /// <summary>
         /// Creates an operation-local walker, optionally validating an outgoing explicit relay.
         /// </summary>
-        internal ComplexValueWalker(ComplexTypeCoordinator owner, bool relay)
+        internal ComplexValueWalker(ComplexTypeCoordinator owner, bool relay, CapturedBodyBudget? budget = null)
         {
             m_owner = owner;
             m_relay = relay;
-            Budget = new CapturedBodyBudget(owner.Options.MaxBodiesPerDelivery);
+            Budget = budget ?? new CapturedBodyBudget(owner.Options.MaxBodiesPerDelivery);
         }
 
         /// <inheritdoc/>

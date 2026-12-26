@@ -634,7 +634,8 @@ times against the reference server. Compare with your model and network before s
 Use the [complex type benchmarks](../perf/README.md#complex-type-discovery-and-reads) to compare a fresh
 session and its first read (`complex-load`) with repeated reads on a warm session (`complex-read`).
 Measure Explicit both with and without `--resolve 1`. Without it the client receives the encoded value but
-does not inspect its fields. For already registered structures use `--scenario read --node-type structure --nodes 10`.
+does not inspect its fields. For registered structures use `--scenario read --node-type structure --sessions 1`
+and compare `--nodes 1`, `--nodes 10` and `--nodes 100`.
 Retaining many small bodies can cost more than decoding known structures. Measure the savings from avoiding
 discovery of unused types separately from the cost of each read.
 
@@ -647,10 +648,10 @@ CPU is client process time; bytes are managed allocations, not retained memory.
 
 | Delivery | Fresh CPU (ms) | Fresh elapsed (ms) | Fresh bytes | Warm CPU (us) | Warm elapsed (us) | Warm bytes |
 |---|---:|---:|---:|---:|---:|---:|
-| Full | 16.17 | 16.64 | 3,971,945 | 69.44 | 73.36 | 1,912 |
-| Materialized | 7.27 | 5.60 | 686,895 | 75.49 | 78.03 | 3,928 |
-| Explicit, receive without resolving | 5.27 | 4.39 | 281,694 | 70.43 | 74.62 | 2,200 |
-| Explicit, resolve every read | 7.29 | 5.52 | 687,037 | 74.05 | 78.76 | 3,848 |
+| Full | 15.70 | 14.95 | 3,977,672 | 69.82 | 65.23 | 1,912 |
+| Materialized | 7.26 | 5.17 | 692,167 | 75.44 | 69.08 | 3,495 |
+| Explicit, receive without resolving | 5.31 | 4.13 | 281,703 | 70.77 | 66.82 | 2,200 |
+| Explicit, resolve every read | 6.79 | 5.17 | 692,007 | 74.70 | 69.69 | 3,191 |
 
 Materialized saves 83% of first-cycle allocations by skipping unused definitions. On a warm read, full
 loading decodes the new value directly from the response. Materialized first retains the encoded body,
@@ -658,16 +659,26 @@ then decodes it into a private result so a codec failure leaves the original res
 binary results share a cache lookup and reuse the thread's decoder, but each still needs its own value.
 Explicit avoids conversion only if the application does not resolve the body.
 
-For this workload, Materialized saves 3,285,050 bytes on the first cycle and costs 2,016 extra bytes per
-subsequent read. That cancels out after about 1,630 more reads. This estimates cumulative allocation,
-not elapsed time or live memory. The median warm working set is 87-90 MiB across modes. Explicit without
+For this workload, Materialized saves 3,285,505 bytes on the first cycle and costs 1,583 extra bytes per
+subsequent read. That cancels out after about 2,075 more reads. This estimates cumulative allocation,
+not elapsed time or live memory. The median warm working set is 86-91 MiB across modes. Explicit without
 resolution saves 93% of first-cycle allocations but does not give the application a typed value.
 
+#### Example: registered BuildInfo values
+
 If all required codecs are **already registered**, leave lazy discovery off. No full load is needed.
-With `--scenario read --node-type structure --nodes 10 --sessions 1`, ten registered `BuildInfo` values
-in one request cost 2,119 bytes and 69.63 microseconds of client CPU with full loading, 5,708 bytes and
-71.57 microseconds with Explicit (receipt only), and 10,808 bytes and 82.40 microseconds with Materialized.
-This control measures the cost of retaining and delivering values without a type discovery miss.
+The following control uses the same measurement settings as the `Vector` example. Each request reads
+the same registered `BuildInfo` variable 1, 10 or 100 times. The client does not need to discover its type.
+
+| Delivery | Bytes for 1 | Bytes for 10 | Bytes for 100 | CPU for 1 (us) | CPU for 10 (us) | CPU for 100 (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| Full | 536 | 2,119 | 17,950 | 67.18 | 73.96 | 122.58 |
+| Materialized | 2,246 | 9,057 | 76,171 | 70.45 | 83.31 | 163.63 |
+| Explicit, receive without resolving | 1,607 | 5,709 | 46,732 | 70.74 | 73.30 | 117.06 |
+
+From 1 to 100 results, each additional value costs about 176 bytes with full loading, 747 bytes with
+Materialized and 456 bytes with Explicit receipt. Increasing the batch size spreads the fixed cost of a
+request across more results, but it does not eliminate the cost of retaining each value.
 
 ### Implementation map
 
@@ -683,10 +694,19 @@ This control measures the cost of retaining and delivering values without a type
    As the `IExtensionObjectCapturePolicy`, `ComplexValueOrigin` selects which fields to capture and holds
    the original mapping and a weak reference to the session generation, not a connection.
    The synchronous decoder stores the type identifier, encoding and owned body in an `ExtensionObject`.
+   For a buffered Materialized Read, the decoder can copy several binary bodies into disjoint slices of
+   one owned block. The estimate uses the first body length and result count and must fit both the remaining
+   message and the 16 KiB preallocation limit. Larger or overflow bodies use separate storage. Explicit
+   bodies stay independent so retaining one cannot keep the rest of the batch alive.
    Never make service requests inside an encoder or decoder. The receive loop must remain free to process
    the metadata response.
-2. `ComplexTypeCoordinator` uses `ComplexValueWalker` to collect the next set of opaque bodies. The generated
-   field visitors follow active fields, including nested structures, arrays, matrices and method arguments.
+2. `ComplexTypeCoordinator` decodes matching cached binary results into a private result array. Each replay
+   gets its own decoder state. A batch can share a template only when its factory, mappings, policy and
+   effective limits match. A leaf codec has no child values to visit. A runtime `Structure` with only
+   primitive fields also qualifies. `ResolveAsync` returns these values without building a wrapper.
+   Otherwise `ComplexValueWalker` collects the next set of opaque bodies under the same deadline and body
+   count as the outer decode. Generated visitors follow the active fields, including nested structures,
+   arrays, matrices and method arguments.
    A newly decoded structure can reveal another set of runtime types. Handwritten `IEncodeable` types
    that carry application values can implement `IVisitableEncodeable.VisitFields(IEncodeableVisitor)`
    to expose those fields in wire order. The walker also handles runtime `IStructure` values directly.

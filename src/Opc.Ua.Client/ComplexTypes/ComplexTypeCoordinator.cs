@@ -187,6 +187,8 @@ namespace Opc.Ua.Client
         internal async ValueTask<T> DeliverAsync<T>(T original, CancellationToken ct) where T : class, IEncodeable
         {
             ComplexValueWalker? walker = null;
+            int cachedIndex = -1;
+            long started = 0;
             try
             {
                 ThrowIfRetired();
@@ -195,7 +197,7 @@ namespace Opc.Ua.Client
                 {
                     return original;
                 }
-                long started = m_clock.GetTimestamp();
+                started = m_clock.GetTimestamp();
                 if (original is PublishResponse publish)
                 {
                     NotificationDelivery.DetachDeferredBodies(publish.NotificationMessage);
@@ -204,16 +206,62 @@ namespace Opc.Ua.Client
                 {
                     NotificationDelivery.DetachDeferredBodies(republish.NotificationMessage);
                 }
-                walker = new ComplexValueWalker(this, relay: false);
-                var copy = (T)original.Clone();
-                await ConvertAsync(copy, walker, started, ct).ConfigureAwait(false);
+                CapturedBodyBudget? budget = null;
+                T? copy = null;
+                if (original is ReadResponse batch && batch.GetType() == typeof(ReadResponse) &&
+                    batch.ResponseHeader is { AdditionalHeader.IsNull: true } &&
+                    batch.Results.Count > 0 && batch.Results.Count <= Options.MaxBodiesPerDelivery &&
+                    batch.Results[0].WrappedValue.TryGetValue(out ExtensionObject first) &&
+                    CanReplayBinary(first) && HasSingleWireType(batch.Results, first))
+                {
+                    cachedIndex = 0;
+                    CheckDeadline(started, ct);
+                    LazyTypeCache cache = GetCache();
+                    if (cache.FindCached(first.TypeId, EncodingType.Binary) is { } image)
+                    {
+                        budget = new CapturedBodyBudget(Options.MaxBodiesPerDelivery, batch: batch.Results.Count > 2);
+                        var values = new DataValue[batch.Results.Count];
+                        bool leaf = true;
+                        for (int i = 0; i < values.Length; i++)
+                        {
+                            cachedIndex = i;
+                            DataValue value = batch.Results[i];
+                            ExtensionObject typed = DecodeCached(value.WrappedValue.GetExtensionObject(),
+                                cache, image, budget, started, ct, out bool isLeaf);
+                            leaf &= isLeaf;
+                            values[i] = value.WithWrappedValue(Variant.From(typed));
+                        }
+                        // Only Results carries application data here. Never overwrite a received value
+                        // or clone an entire results array just to replace it.
+                        copy = (T)(IEncodeable)new ReadResponse
+                        {
+                            ResponseHeader = batch.ResponseHeader,
+                            DiagnosticInfos = batch.DiagnosticInfos,
+                            Results = ArrayOf.Wrapped(values)
+                        };
+                        if (leaf)
+                        {
+                            CompleteLeafDelivery(budget, started, ct);
+                            return copy;
+                        }
+                    }
+                    cachedIndex = -1;
+                }
+                copy ??= (T)original.Clone();
+                walker = new ComplexValueWalker(this, relay: false, budget);
+                await ConvertAsync(copy, walker, started, ct, budget == null ? 0 : 1).ConfigureAwait(false);
                 ThrowIfRetired();
                 return copy;
             }
             catch (Exception ex) when (ex is not OutOfMemoryException && original is IServiceResponse)
             {
                 ArrayOf<string> paths = ex is ServiceResultException { Result: NotificationConversionError error }
-                    ? error.Paths : walker == null ? [] : [.. walker.Paths];
+                    ? error.Paths : cachedIndex >= 0 ? [$"ReadResponse.Results[{cachedIndex}].Body"] :
+                        walker == null ? [] : [.. walker.Paths];
+                if (cachedIndex >= 0)
+                {
+                    RecordResolution(started);
+                }
                 throw new ComplexTypeDeliveryException((IServiceResponse)original, paths, ex, Origin);
             }
             catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException) &&
@@ -238,8 +286,33 @@ namespace Opc.Ua.Client
         {
             ThrowIfRetired();
             long started = m_clock.GetTimestamp();
+            CapturedBodyBudget? budget = null;
+            if (CanReplayBinary(raw))
+            {
+                CheckDeadline(started, ct);
+                LazyTypeCache cache = GetCache();
+                if (cache.FindCached(raw.TypeId, EncodingType.Binary) is { } image)
+                {
+                    budget = new CapturedBodyBudget(Options.MaxBodiesPerDelivery);
+                    try
+                    {
+                        raw = DecodeCached(raw, cache, image, budget, started, ct, out bool leaf);
+                        if (leaf)
+                        {
+                            CompleteLeafDelivery(budget, started, ct);
+                            return raw;
+                        }
+                    }
+                    catch
+                    {
+                        RecordResolution(started);
+                        throw;
+                    }
+                }
+            }
             var root = new CallMethodResult { OutputArguments = [Variant.From(raw)] };
-            await ConvertAsync(root, new ComplexValueWalker(this, relay: false), started, ct).ConfigureAwait(false);
+            await ConvertAsync(root, new ComplexValueWalker(this, relay: false, budget), started, ct,
+                budget == null ? 0 : 1).ConfigureAwait(false);
             ThrowIfRetired();
             if (!root.OutputArguments[0].TryGetValue(out ExtensionObject typed) ||
                 !typed.TryGetValue(out IEncodeable? _))
@@ -319,14 +392,13 @@ namespace Opc.Ua.Client
         }
 
         private async ValueTask ConvertAsync(
-            IEncodeable copy, ComplexValueWalker walker, long started, CancellationToken ct)
+            IEncodeable copy, ComplexValueWalker walker, long started, CancellationToken ct, int firstRound = 0)
         {
             CancellationTokenSource? deadline = null;
             CancellationTokenSource? linked = null;
-            bool converting = false;
+            bool converting = firstRound != 0;
             try
             {
-                int firstRound = TryConvertCachedBinary() ? 1 : 0;
                 // A cached outer codec can still expose an unknown nested type.
                 walker.Walk(copy);
                 if (walker.Bodies.Count == 0 && firstRound == 0)
@@ -334,7 +406,7 @@ namespace Opc.Ua.Client
                     return;
                 }
                 converting = true;
-                CheckDeadline();
+                CheckDeadline(started, ct);
                 for (int round = firstRound; walker.Bodies.Count != 0; round++)
                 {
                     if (round >= MaxNestingLevels)
@@ -353,7 +425,7 @@ namespace Opc.Ua.Client
                                 .ConfigureAwait(false);
                         for (int i = 0; i < results.Length; i++)
                         {
-                            CheckDeadline();
+                            CheckDeadline(started, ct);
                             results[i] = Decode(owner, image, walker, i);
                         }
                         ValidateSource(owner, cache);
@@ -370,17 +442,17 @@ namespace Opc.Ua.Client
                                 .EnsureAsync(ids, group.Key.Encoding, DiscoveryToken()).ConfigureAwait(false);
                             foreach (int i in group)
                             {
-                                CheckDeadline();
+                                CheckDeadline(started, ct);
                                 results[i] = Decode(owner, image, walker, i);
                             }
                             ValidateSource(owner, cache);
                         }
                     }
-                    CheckDeadline();
+                    CheckDeadline(started, ct);
                     walker.Walk(copy, results);
-                    CheckDeadline();
+                    CheckDeadline(started, ct);
                     walker.Walk(copy);
-                    CheckDeadline();
+                    CheckDeadline(started, ct);
                 }
             }
             catch (OperationCanceledException ex) when (deadline?.IsCancellationRequested == true &&
@@ -394,98 +466,13 @@ namespace Opc.Ua.Client
                 deadline?.Dispose();
                 if (converting)
                 {
-                    m_cache.ResolutionDuration.Record(m_clock.GetElapsedTime(started).TotalMilliseconds);
+                    RecordResolution(started);
                 }
-            }
-
-            bool TryConvertCachedBinary()
-            {
-                ExtensionObject first;
-                if (copy is ReadResponse { Results.Count: > 0, ResponseHeader.AdditionalHeader.IsNull: true } read)
-                {
-                    if (read.Results.Count > Options.MaxBodiesPerDelivery ||
-                        !read.Results[0].WrappedValue.TryGetValue(out first) || !HasSingleWireType(read.Results, first))
-                    {
-                        return false;
-                    }
-                }
-                else if (copy is not CallMethodResult { OutputArguments.Count: 1 } root ||
-                    !root.OutputArguments[0].TryGetValue(out first))
-                {
-                    return false;
-                }
-                if (first.RetainedEnvelopeEncoding != EncodingType.Binary ||
-                    first.Encoding != ExtensionObjectEncoding.Binary ||
-                    !ReferenceEquals(first.CapturePolicy, Origin) || MaxNestingLevels < 2)
-                {
-                    return false;
-                }
-                int index = 0;
-                try
-                {
-                    CheckDeadline();
-                    LazyTypeCache cache = GetCache();
-                    IServiceMessageContext? image = cache.FindCached(first.TypeId, EncodingType.Binary);
-                    if (image == null)
-                    {
-                        return false;
-                    }
-                    converting = true;
-                    if (copy is ReadResponse response)
-                    {
-                        // Build private results without allocating a discovery batch or paths on a hit.
-                        var values = new DataValue[response.Results.Count];
-                        for (; index < values.Length; index++)
-                        {
-                            DataValue value = response.Results[index];
-                            ExtensionObject typed = DecodeCached(value.WrappedValue.GetExtensionObject(), cache, image);
-                            values[index] = value.WithWrappedValue(Variant.From(typed));
-                        }
-                        response.Results = ArrayOf.Wrapped(values);
-                    }
-                    else
-                    {
-                        // ResolveAsync uses a one-element container for its root.
-                        ((CallMethodResult)copy).OutputArguments = [Variant.From(DecodeCached(first, cache, image))];
-                    }
-                    return true;
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    walker.Paths.Add(copy is ReadResponse
-                        ? $"ReadResponse.Results[{index}].Body" : "CallMethodResult.OutputArguments[0].Body");
-                    throw;
-                }
-            }
-
-            ExtensionObject DecodeCached(ExtensionObject value, LazyTypeCache cache, IServiceMessageContext image)
-            {
-                CheckDeadline();
-                walker.Budget.Charge();
-                if (!value.TryDecodeRetained(image, out IEncodeable? decoded, walker.Budget))
-                {
-                    throw new ServiceResultException(StatusCodes.BadDecodingError,
-                        "Could not decode the retained binary value.");
-                }
-                ValidateSource(this, cache);
-                CheckDeadline();
-                return new ExtensionObject(value.TypeId, decoded);
-            }
-
-            TimeSpan CheckDeadline()
-            {
-                ct.ThrowIfCancellationRequested();
-                TimeSpan remaining = Options.ResolutionTimeout - m_clock.GetElapsedTime(started);
-                if (remaining <= TimeSpan.Zero)
-                {
-                    throw new ServiceResultException(StatusCodes.BadTimeout, "Complex value resolution timed out.");
-                }
-                return remaining;
             }
 
             CancellationToken DiscoveryToken()
             {
-                TimeSpan remaining = CheckDeadline();
+                TimeSpan remaining = CheckDeadline(started, ct);
                 if (deadline == null)
                 {
                     deadline = m_clock.CreateCancellationTokenSource(remaining);
@@ -496,6 +483,77 @@ namespace Opc.Ua.Client
                 }
                 return linked?.Token ?? deadline.Token;
             }
+        }
+
+        private bool CanReplayBinary(ExtensionObject value)
+        {
+            return value.RetainedEnvelopeEncoding == EncodingType.Binary &&
+                value.Encoding == ExtensionObjectEncoding.Binary &&
+                ReferenceEquals(value.CapturePolicy, Origin) && MaxNestingLevels >= 2;
+        }
+
+        private ExtensionObject DecodeCached(ExtensionObject value, LazyTypeCache cache, IServiceMessageContext image,
+            CapturedBodyBudget budget, long started, CancellationToken ct, out bool leaf)
+        {
+            CheckDeadline(started, ct);
+            budget.Charge();
+            if (!value.TryDecodeRetained(image, out IEncodeable? decoded, budget))
+            {
+                throw new ServiceResultException(StatusCodes.BadDecodingError,
+                    "Could not decode the retained binary value.");
+            }
+            leaf = IsLeaf(decoded);
+            ValidateSource(this, cache);
+            CheckDeadline(started, ct);
+            return new ExtensionObject(value.TypeId, decoded);
+        }
+
+        private bool IsLeaf(IEncodeable value)
+        {
+            // The generator omits the visitor for leaf codecs. Retained decoders reject hidden captures.
+            if (value is not IVisitableEncodeable and not IStructure)
+            {
+                return true;
+            }
+            // The runtime Structure adapter can also prove a leaf from its concrete primitive layout.
+            // Subclasses, optional fields, unions and abstract field types keep the normal traversal.
+            if (value.GetType() != typeof(Encoders.Structure) || MaxNestingLevels < 3)
+            {
+                return false;
+            }
+            IReadOnlyList<IStructureField> fields = ((IStructure)value).GetFields();
+            for (int i = 0; i < fields.Count; i++)
+            {
+                if (fields[i].TypeInfo.BuiltInType is not (>= BuiltInType.Boolean and <= BuiltInType.LocalizedText))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void CompleteLeafDelivery(CapturedBodyBudget budget, long started, CancellationToken ct)
+        {
+            budget.CompleteInspection(0);
+            ThrowIfRetired();
+            CheckDeadline(started, ct);
+            RecordResolution(started);
+        }
+
+        private void RecordResolution(long started)
+        {
+            m_cache.ResolutionDuration.Record(m_clock.GetElapsedTime(started).TotalMilliseconds);
+        }
+
+        private TimeSpan CheckDeadline(long started, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            TimeSpan remaining = Options.ResolutionTimeout - m_clock.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw new ServiceResultException(StatusCodes.BadTimeout, "Complex value resolution timed out.");
+            }
+            return remaining;
         }
 
         private static bool HasSingleWireType(ArrayOf<DataValue> results, ExtensionObject first)

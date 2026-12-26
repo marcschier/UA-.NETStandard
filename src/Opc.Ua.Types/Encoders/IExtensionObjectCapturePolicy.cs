@@ -14,10 +14,21 @@ namespace Opc.Ua
         /// <summary>
         /// Sets the aggregate limit for the entire logical delivery.
         /// </summary>
-        internal CapturedBodyBudget(int maximum)
+        internal CapturedBodyBudget(int maximum, bool batch = false)
         {
             m_maximum = maximum;
+            IsBatch = batch;
         }
+
+        /// <summary>
+        /// Whether multiple matching binary bodies are being replayed for this delivery.
+        /// </summary>
+        internal bool IsBatch { get; }
+
+        /// <summary>
+        /// A pristine context for this batch, never passed to a codec.
+        /// </summary>
+        internal ServiceMessageContext? ReplayTemplate { get; set; }
 
         /// <summary>
         /// Records a nested body that must be decoded inline or exposed by the next visitor pass.

@@ -67,6 +67,7 @@ namespace Opc.Ua
             DeferNotificationBodies = context is ServiceMessageContext { DeferNotificationBodies: true };
             RecycleNotificationBodies = context is ServiceMessageContext { RecycleNotificationBodies: true };
             ExtensionObjectCapturePolicy = (context as ServiceMessageContext)?.ExtensionObjectCapturePolicy;
+            BatchBinaryCaptures = context is ServiceMessageContext { BatchBinaryCaptures: true };
             JsonEncodingProfile = (context as ServiceMessageContext)?.JsonEncodingProfile;
         }
 
@@ -194,6 +195,11 @@ namespace Opc.Ua
         internal IExtensionObjectCapturePolicy? ExtensionObjectCapturePolicy { get; set; }
 
         /// <summary>
+        /// Allows short-lived binary read results to share owned storage during materialized delivery.
+        /// </summary>
+        internal bool BatchBinaryCaptures { get; init; }
+
+        /// <summary>
         /// Gets the negotiated JSON wire shape for channels supporting multiple profiles.
         /// </summary>
         internal JsonEncoderOptions? JsonEncodingProfile { get; init; }
@@ -217,6 +223,15 @@ namespace Opc.Ua
         /// Gets the monotonic version of the namespace/server table holders.
         /// </summary>
         internal long MappingVersion => Volatile.Read(ref m_mapping).Version;
+
+        /// <summary>
+        /// Copies a pristine retained-body context. The immutable table snapshot and its update
+        /// gate can be shared. Each codec gets private limits, table setters and nested-body counters.
+        /// </summary>
+        internal ServiceMessageContext CopyForReplay()
+        {
+            return (ServiceMessageContext)MemberwiseClone();
+        }
 
         /// <summary>
         /// The namespace and server tables with the version they were published at.

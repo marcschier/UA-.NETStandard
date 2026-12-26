@@ -21,6 +21,7 @@ namespace Opc.Ua.Client
         {
             m_owner = new WeakReference<ComplexTypeCoordinator>(owner);
             m_jsonProfile = owner.JsonProfile;
+            m_batchBinaryCaptures = owner.Options.Delivery == ComplexTypeDelivery.Materialized;
             m_namespaceTable = new WeakReference<StringTable>(context.NamespaceUris);
             m_serverTable = new WeakReference<StringTable>(context.ServerUris);
             m_namespaces = context.NamespaceUris.CapturePrefix(out m_namespaceEpoch);
@@ -113,6 +114,7 @@ namespace Opc.Ua.Client
                 MaxEncodingNestingLevels = source.MaxEncodingNestingLevels,
                 DeferNotificationBodies = source is ServiceMessageContext { DeferNotificationBodies: true },
                 RecycleNotificationBodies = source is ServiceMessageContext { RecycleNotificationBodies: true },
+                BatchBinaryCaptures = m_batchBinaryCaptures,
                 ExtensionObjectCapturePolicy = this
             };
         }
@@ -211,6 +213,7 @@ namespace Opc.Ua.Client
 
         private readonly WeakReference<ComplexTypeCoordinator> m_owner;
         private readonly JsonEncoderOptions? m_jsonProfile;
+        private readonly bool m_batchBinaryCaptures;
         private ComplexValueOrigin? m_latest;
         private readonly WeakReference<StringTable> m_namespaceTable;
         private readonly WeakReference<StringTable> m_serverTable;

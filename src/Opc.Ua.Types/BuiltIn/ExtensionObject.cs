@@ -1043,21 +1043,50 @@ namespace Opc.Ua
                 : context.MaxEncodingNestingLevels;
         }
 
-        private IEncodeable? DecodeCore(IServiceMessageContext context, CapturedBodyBudget? budget)
+        private ServiceMessageContext CreateReplayContext(IServiceMessageContext context, CapturedBodyBudget? budget)
         {
+            int strings = SmallerLimit(m_maxStringLength, context.MaxStringLength);
+            int arrays = SmallerLimit(m_maxArrayLength, context.MaxArrayLength);
+            int bytes = SmallerLimit(m_maxByteStringLength, context.MaxByteStringLength);
+            int message = SmallerLimit(m_maxMessageSize, context.MaxMessageSize);
+            int nesting = Math.Min(m_maxNesting, GetNestingLimit(context));
+            int recoveries = Math.Min(m_maxRecoveries, context.MaxDecoderRecoveries);
+            if (budget?.ReplayTemplate is { } template &&
+                ReferenceEquals(template.Factory, context.Factory) &&
+                ReferenceEquals(template.NamespaceUris, context.NamespaceUris) &&
+                ReferenceEquals(template.ServerUris, context.ServerUris) &&
+                ReferenceEquals(template.Telemetry, context.Telemetry) &&
+                ReferenceEquals(template.ExtensionObjectCapturePolicy, Policy) &&
+                template.MaxStringLength == strings && template.MaxArrayLength == arrays &&
+                template.MaxByteStringLength == bytes && template.MaxMessageSize == message &&
+                template.MaxEncodingNestingLevels == nesting && template.MaxDecoderRecoveries == recoveries)
+            {
+                return template.CopyForReplay();
+            }
             var bounded = new ServiceMessageContext(
                 context.Telemetry, context.Factory, context.NamespaceUris, context.ServerUris)
             {
-                MaxStringLength = SmallerLimit(m_maxStringLength, context.MaxStringLength),
-                MaxArrayLength = SmallerLimit(m_maxArrayLength, context.MaxArrayLength),
-                MaxByteStringLength = SmallerLimit(m_maxByteStringLength, context.MaxByteStringLength),
-                MaxMessageSize = SmallerLimit(m_maxMessageSize, context.MaxMessageSize),
-                MaxEncodingNestingLevels = Math.Min(m_maxNesting, GetNestingLimit(context)),
-                MaxDecoderRecoveries = Math.Min(m_maxRecoveries, context.MaxDecoderRecoveries),
+                MaxStringLength = strings,
+                MaxArrayLength = arrays,
+                MaxByteStringLength = bytes,
+                MaxMessageSize = message,
+                MaxEncodingNestingLevels = nesting,
+                MaxDecoderRecoveries = recoveries,
                 ExtensionObjectCapturePolicy = Policy,
                 CaptureBudget = budget,
                 IsRetainedDecode = true
             };
+            if (budget is { IsBatch: true, ReplayTemplate: null })
+            {
+                budget.ReplayTemplate = bounded;
+                return bounded.CopyForReplay();
+            }
+            return bounded;
+        }
+
+        private IEncodeable? DecodeCore(IServiceMessageContext context, CapturedBodyBudget? budget)
+        {
+            ServiceMessageContext bounded = CreateReplayContext(context, budget);
             CheckSize(bounded);
             if (!bounded.Factory.TryGetEncodeableType(Raw.TypeId, out IEncodeableType? activator))
             {

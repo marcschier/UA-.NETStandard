@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 using System;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Time.Testing;
@@ -166,6 +167,108 @@ namespace Opc.Ua.Client.Tests.ComplexTypes
             Assert.That(received.Results[0].StatusCode, Is.EqualTo(StatusCodes.Good));
             Assert.That(received.Results[0].OutputArguments[0], Is.EqualTo(Variant.From(42u)));
             Assert.That(received.Results[0].OutputArguments[1].GetExtensionObject().TryGetAsBinary(out _), Is.True);
+        }
+
+        /// <summary>
+        /// Matching Materialized bodies use disjoint owned slices. Explicit values and bodies that do not
+        /// fit the block remain independent. None depend on the lifetime of the transport buffer.
+        /// </summary>
+        [TestCase(ComplexTypeDelivery.Materialized)]
+        [TestCase(ComplexTypeDelivery.Explicit)]
+        public async Task BinaryReadBatchOwnsTheBodiesAfterTransportReuseAsync(ComplexTypeDelivery mode)
+        {
+            await using SessionMock session = SessionMock.Create();
+            session.SetConnected();
+            var options = s_materialized with { Delivery = mode };
+            await using var owner = new ComplexTypeCoordinator(session, options, TimeProvider.System);
+            string[] names = ["first", "other", new string('z', 512)];
+            var response = new ReadResponse
+            {
+                Results = Array.ConvertAll(names, name =>
+                    new DataValue(new ExtensionObject(new BuildInfo { ProductName = name }))
+                        .WithStatus(StatusCodes.GoodClamped))
+            };
+            using var encoder = new BinaryEncoder(owner.Source);
+            response.Encode(encoder);
+            byte[] wire = encoder.CloseAndReturnBuffer()!;
+            var received = new ReadResponse();
+            using (var decoder = new BinaryDecoder(wire, owner.Origin.Create(owner.Source)))
+            {
+                received.Decode(decoder);
+            }
+            Array.Clear(wire, 0, wire.Length);
+
+            ArraySegment<byte> first = Segment(0);
+            ArraySegment<byte> other = Segment(1);
+            Assert.That(ReferenceEquals(first.Array, other.Array),
+                Is.EqualTo(mode == ComplexTypeDelivery.Materialized));
+            if (mode == ComplexTypeDelivery.Materialized)
+            {
+                Assert.That(other.Offset, Is.GreaterThanOrEqualTo(first.Offset + first.Count));
+            }
+            Assert.That(Segment(2).Array, Is.Not.SameAs(first.Array));
+            ReadResponse result = await owner.DeliverAsync(received, CancellationToken.None).ConfigureAwait(false);
+            for (int i = 0; i < names.Length; i++)
+            {
+                Assert.That(result.Results[i].StatusCode, Is.EqualTo(StatusCodes.GoodClamped));
+                ExtensionObject body = result.Results[i].WrappedValue.GetExtensionObject();
+                if (mode == ComplexTypeDelivery.Explicit)
+                {
+                    body = await body.ResolveAsync().ConfigureAwait(false);
+                }
+                Assert.That(body.TryGetValue(out BuildInfo? decoded), Is.True);
+                Assert.That(decoded!.ProductName, Is.EqualTo(names[i]));
+                Assert.That(received.Results[i].WrappedValue.GetExtensionObject().TryGetAsBinary(out _), Is.True);
+            }
+
+            ArraySegment<byte> Segment(int index)
+            {
+                ExtensionObject body = received.Results[index].WrappedValue.GetExtensionObject();
+                Assert.That(body.TryGetAsBinary(out ByteString bytes), Is.True);
+                Assert.That(MemoryMarshal.TryGetArray(bytes.Memory, out ArraySegment<byte> segment), Is.True);
+                Assert.That(segment.Array, Is.Not.SameAs(wire));
+                return segment;
+            }
+        }
+
+        /// <summary>
+        /// Cached outer codecs that expose nested values continue on the same aggregate body budget.
+        /// </summary>
+        [TestCase(5)]
+        [TestCase(6)]
+        public async Task CachedBatchTraversesNestedBodiesWithTheOriginalBudgetAsync(int maximum)
+        {
+            await using SessionMock session = SessionMock.Create();
+            session.SetConnected();
+            var options = s_materialized with { MaxBodiesPerDelivery = maximum };
+            await using var owner = new ComplexTypeCoordinator(session, options, TimeProvider.System);
+            var outer = new HistoryData
+            {
+                DataValues = [new DataValue(new ExtensionObject(new BuildInfo { ProductName = "nested" }))]
+            };
+            var received = new ReadResponse
+            {
+                Results = [new DataValue(Capture(owner, outer)), new DataValue(Capture(owner, outer)),
+                    new DataValue(Capture(owner, outer))]
+            };
+            if (maximum == 5)
+            {
+                ComplexTypeDeliveryException? failure = await Assert.ThrowsAsync<ComplexTypeDeliveryException>(
+                    async () => await owner.DeliverAsync(received, CancellationToken.None).ConfigureAwait(false))
+                    .ConfigureAwait(false);
+                Assert.That(failure!.StatusCode, Is.EqualTo(StatusCodes.BadEncodingLimitsExceeded));
+                Assert.That(failure.Response, Is.SameAs(received));
+            }
+            else
+            {
+                ReadResponse result = await owner.DeliverAsync(received, CancellationToken.None).ConfigureAwait(false);
+                Assert.That(result.Results[2].WrappedValue.TryGetStructure<HistoryData>(out HistoryData? history),
+                    Is.True);
+                Assert.That(history!.DataValues[0].WrappedValue.TryGetStructure<BuildInfo>(out BuildInfo? value),
+                    Is.True);
+                Assert.That(value!.ProductName, Is.EqualTo("nested"));
+            }
+            Assert.That(received.Results[0].WrappedValue.GetExtensionObject().TryGetAsBinary(out _), Is.True);
         }
 
         /// <summary>

@@ -171,8 +171,23 @@ two cases measure receipt, not the cost of obtaining a usable structure.
 To compare [delivery modes for one Vector](../docs/ComplexTypes.md#example-one-server-defined-vector),
 run the four cases serially without concurrent builds. Reverse the order each round and take the
 median of five rounds per case. On a host with suitable CPU sets, add `--client-cores 4
---client-affinity 0xF0 --server-affinity 0xF` to isolate client and server work. For the registered-type
-control, use `--scenario read --node-type structure --nodes 10 --sessions 1` without `--resolve 1`.
+--client-affinity 0xF0 --server-affinity 0xF` to isolate client and server work.
+
+For the registered `BuildInfo` control, vary the number of values per request to separate the
+fixed cost of a Read from the cost of each additional value. Explicit measures receipt only.
+
+```powershell
+foreach ($size in 1, 10, 100) {
+    foreach ($mode in 'eager', 'materialized', 'explicit') {
+        & $harness run --scenario read --node-type structure --nodes $size --sessions 1 `
+            --complex-types $mode --simulation 0 --gc-events 0 --warmup 5 --duration 12
+    }
+}
+```
+
+Estimate additional bytes per value as `(allocB for 100 - allocB for 1) / 99`. Compare the
+10-value result with that estimate. A jump can indicate a different allocation strategy, such
+as a batch that no longer fits in the shared binary capture buffer.
 
 Compare `client-per-op:` (`allocB`, `cpuUs`) and `client:` (`elapsedUs`, wall time divided by
 completed operations). Allocation is process-wide managed allocation, not retained memory.

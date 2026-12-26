@@ -1189,13 +1189,14 @@ namespace Opc.Ua
         /// <exception cref="ServiceResultException"></exception>
         public ByteString ReadByteString(int maxByteStringLength)
         {
+            int length = ReadByteStringLength(maxByteStringLength);
+            return length < 0 ? default : ReadByteStringBytes(length);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int ReadByteStringLength(int maxByteStringLength)
+        {
             int length = SafeReadInt32();
-
-            if (length < 0)
-            {
-                return default;
-            }
-
             if (maxByteStringLength > 0 && maxByteStringLength < length)
             {
                 throw ServiceResultException.Create(
@@ -1205,7 +1206,7 @@ namespace Opc.Ua
                     length);
             }
 
-            return ReadByteStringBytes(length);
+            return length;
         }
 
         /// <summary>
@@ -1216,6 +1217,34 @@ namespace Opc.Ua
         private ByteString ReadByteStringBytes(int length)
         {
             return ByteString.From(SafeReadBytes(length));
+        }
+
+        private ByteString ReadBatchBody()
+        {
+            int length = ReadByteStringLength(Context.MaxByteStringLength);
+            if (length < 0)
+            {
+                return default;
+            }
+            if (m_captureBatchSize > 1)
+            {
+                // Size one owned block from the first body. Do not trust a wire count to reserve
+                // more than the remaining input or the normal array preallocation limit.
+                long size = (long)length * m_captureBatchSize;
+                m_captureBatchSize = 1;
+                if (size > 0 && size <= kMaxPreallocatedArrayBytes && size <= GetRemainingLength())
+                {
+                    m_captureSpace = new byte[(int)size];
+                }
+            }
+            if (length == 0 || length > m_captureSpace.Length)
+            {
+                return ReadByteStringBytes(length);
+            }
+            Memory<byte> body = m_captureSpace[..length];
+            SafeReadBytes(body.Span);
+            m_captureSpace = m_captureSpace[length..];
+            return new ByteString(body);
         }
 
         /// <inheritdoc/>
@@ -2006,7 +2035,30 @@ namespace Opc.Ua
         /// <inheritdoc/>
         public ArrayOf<DataValue> ReadDataValueArray(string? fieldName)
         {
-            return ReadArray<DataValue, DataValueElementReader>(default);
+            return Context is ServiceMessageContext { BatchBinaryCaptures: true } &&
+                m_hasBuffer && m_captureBatchSize == 0 && fieldName == "Results"
+                ? ReadCapturedResults()
+                : ReadArray<DataValue, DataValueElementReader>(default);
+        }
+
+        private ArrayOf<DataValue> ReadCapturedResults()
+        {
+            var reader = new DataValueElementReader();
+            int length = ReadArrayLength(reader.MinElementSize, nameof(ReadDataValueArray));
+            if (length < 0)
+            {
+                return default;
+            }
+            m_captureBatchSize = length;
+            try
+            {
+                return ReadArrayElements<DataValue, DataValueElementReader>(length, reader);
+            }
+            finally
+            {
+                m_captureBatchSize = 0;
+                m_captureSpace = default;
+            }
         }
 
         /// <inheritdoc/>
@@ -3996,7 +4048,9 @@ namespace Opc.Ua
                 CheckNestingLevel(m_nestingLevel);
                 if (encoding == (byte)ExtensionObjectEncoding.Binary)
                 {
-                    ByteString bytes = ReadByteString(Context.MaxByteStringLength);
+                    ByteString bytes = m_captureBatchSize > 1 || !m_captureSpace.IsEmpty
+                        ? ReadBatchBody()
+                        : ReadByteString(Context.MaxByteStringLength);
                     if (bytes.IsNull)
                     {
                         throw new ServiceResultException(
@@ -4318,6 +4372,8 @@ namespace Opc.Ua
         // being read, and the most bytes they may take per remaining message
         // byte, see ReadArrayElements.
         private long m_preallocatedBytes;
+        private int m_captureBatchSize;
+        private Memory<byte> m_captureSpace;
         private const int kMaxPreallocatedBytesPerRemainingByte = 8;
         private const int kMaxRetainedSegments = 256;
 

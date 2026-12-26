@@ -77,6 +77,51 @@ namespace Opc.Ua.Types.Tests.Encoders
         }
 
         /// <summary>
+        /// A codec can replace its own mapping or change a limit. Neither may affect a sibling, and
+        /// a stricter capture in the same delivery must not inherit the first body's limits.
+        /// </summary>
+        [Test]
+        public void BatchReplayIsolatesCodecStateAndHonorsEachCaptureLimit()
+        {
+            ServiceMessageContext context = CreateContext();
+            context.ExtensionObjectCapturePolicy = new Policy();
+            context.MaxStringLength = 128;
+            Argument argument = CreateArgument();
+            byte[] wire = Encode(EncodingType.Binary, context,
+                encoder => encoder.WriteExtensionObject("F", new ExtensionObject(argument)));
+            ExtensionObject first = Read(EncodingType.Binary, context, wire);
+            ExtensionObject second = Read(EncodingType.Binary, context, wire);
+            context.MaxStringLength = 1;
+            ExtensionObject strict = Read(EncodingType.Binary, context, wire);
+            context.MaxStringLength = 128;
+            var codec = new Mock<IEncodeableType>();
+            codec.SetupGet(type => type.Type).Returns(typeof(Argument));
+            codec.SetupGet(type => type.XmlName).Returns(new XmlQualifiedName("BatchArgument"));
+            codec.Setup(type => type.CreateInstance()).Returns(() =>
+            {
+                var value = new Mock<IEncodeable>();
+                value.SetupGet(item => item.BinaryEncodingId).Returns(argument.BinaryEncodingId);
+                value.Setup(item => item.Decode(It.IsAny<IDecoder>())).Callback<IDecoder>(decoder =>
+                {
+                    var local = (ServiceMessageContext)decoder.Context;
+                    Assert.That(local.NamespaceUris, Is.SameAs(context.NamespaceUris));
+                    new Argument().Decode(decoder);
+                    local.NamespaceUris = new NamespaceTable();
+                    local.MaxStringLength = 1;
+                });
+                return value.Object;
+            });
+            context.Factory.Builder.AddEncodeableType(argument.BinaryEncodingId, codec.Object).Commit();
+            var budget = new CapturedBodyBudget(3, batch: true);
+            Assert.That(first.TryDecodeRetained(context, out IEncodeable? one, budget), Is.True);
+            Assert.That(second.TryDecodeRetained(context, out IEncodeable? two, budget), Is.True);
+            Assert.That(two, Is.Not.SameAs(one));
+            Assert.That(() => strict.TryDecodeRetained(context, out _, budget),
+                Throws.TypeOf<ServiceResultException>().With.Property(nameof(ServiceResultException.StatusCode))
+                    .EqualTo(StatusCodes.BadEncodingLimitsExceeded));
+        }
+
+        /// <summary>
         /// Variant-only capture covers scalar, array and matrix elements while ordinary typed fields decode eagerly.
         /// </summary>
         [TestCase(EncodingType.Binary)]
