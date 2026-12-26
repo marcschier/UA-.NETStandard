@@ -1266,6 +1266,12 @@ namespace Opc.Ua.Client.Subscriptions
                     return;
                 }
                 uint oldest = GetOldestPendingSequenceNumber();
+                if (m_delivery != null && IsNewerSequenceNumber(oldest, m_keepAliveGapEnd))
+                {
+                    // Like a keep-alive, the first buffered successor proves the entire preceding
+                    // range was sent. Late originals may change the oldest entry during activation.
+                    m_keepAliveGapEnd = oldest;
+                }
                 await RepublishConsecutiveAsync(oldest, GetKnownAvailableSequenceNumbers(), ct)
                     .ConfigureAwait(false);
                 await DrainPendingMessagesAsync(
@@ -2694,7 +2700,8 @@ namespace Opc.Ua.Client.Subscriptions
                         ordinaryGapEnd = firstBuffered;
                     }
                 }
-                if (isRetry && transfer.GapSequence != 0 && m_keepAliveGapEnd != 0)
+                if (isRetry && transfer.GapSequence != 0 && m_keepAliveGapEnd != 0 &&
+                    IsNewerSequenceNumber(transfer.GapSequence, LastDataSequenceNumberProcessed))
                 {
                     // Include consecutive keep-alive candidates in this walk. Each one gets the
                     // same ingress reconciliation and readiness handling as the interrupted gap.
@@ -2759,14 +2766,6 @@ namespace Opc.Ua.Client.Subscriptions
                     {
                         break;
                     }
-                    if (m_unavailableGap != 0 && IsNewerSequenceNumber(sequenceNumber, m_unavailableGap) &&
-                        IsNewerSequenceNumber(m_unavailableGap, LastDataSequenceNumberProcessed) &&
-                        !m_pendingMessages.ContainsKey(m_unavailableGap) &&
-                        originals?.ContainsKey(m_unavailableGap) != true)
-                    {
-                        HoldGapTail(advertisedIndex);
-                        break;
-                    }
                     if (LastDataSequenceNumberProcessed != 0 &&
                         !IsNewerSequenceNumber(
                             sequenceNumber,
@@ -2804,6 +2803,15 @@ namespace Opc.Ua.Client.Subscriptions
                     }
                     if (HoldForPredecessor(sequenceNumber))
                     {
+                        break;
+                    }
+                    uint expected = GetNextSequenceNumber(LastDataSequenceNumberProcessed);
+                    if (LastDataSequenceNumberProcessed != 0 && IsNewerSequenceNumber(sequenceNumber, expected) &&
+                        (m_unavailableGap == expected || IsOrdinaryGap(expected)))
+                    {
+                        // More than one consecutive original can be absent from the replacement list.
+                        m_unavailableGap = expected;
+                        HoldGapTail(advertisedIndex);
                         break;
                     }
                     // A buffered original may retire without making a Republish attempt of its own.
@@ -2942,7 +2950,7 @@ namespace Opc.Ua.Client.Subscriptions
                     {
                         m_gapTail = new TransferRecovery(advertised.AsSpan(start).ToArray(), generation, IsRetry: true)
                         {
-                            GapSequence = IsOrdinaryGap(advertised[start]) ? advertised[start] : 0
+                            GapSequence = m_unavailableGap
                         };
                     }
                 }

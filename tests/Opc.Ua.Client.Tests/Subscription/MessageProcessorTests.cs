@@ -2412,10 +2412,13 @@ namespace Opc.Ua.Client.Subscriptions
         /// <summary>
         /// A transfer omitting the first gap must not discard later in-flight originals in the same gap.
         /// </summary>
-        [TestCase(false)]
-        [TestCase(true)]
+        [TestCase(false, false)]
+        [TestCase(false, true)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
         [CancelAfter(10_000)]
-        public async Task OmittedFirstGapRetainsTheOrdinaryIntervalAsync(bool buffered, CancellationToken ct)
+        public async Task OmittedFirstGapRetainsTheOrdinaryIntervalAsync(
+            bool buffered, bool omitBoth, CancellationToken ct)
         {
             var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
             var clock = new FakeTimeProvider();
@@ -2429,6 +2432,7 @@ namespace Opc.Ua.Client.Subscriptions
                 SetupRepublishFailingFirst(2, 1, onLastFailure: () => failed.TrySetResult(true));
                 await sut.OnPublishReceivedAsync(BuildDataChangeMessage(4), [2, 3, 4], []).ConfigureAwait(false);
                 await WaitForMissingCountAsync(sut, 2).ConfigureAwait(false);
+                await WaitForKeepAliveBarrierAsync(sut, 2).ConfigureAwait(false);
                 clock.Advance(TimeSpan.FromMilliseconds(150));
                 await failed.Task.WaitAsync(ct).ConfigureAwait(false);
             }
@@ -2442,9 +2446,21 @@ namespace Opc.Ua.Client.Subscriptions
             SetupRepublishFailingFirst(3, 1, unavailable: true, onLastFailure: () => missing.TrySetResult(true));
             await sut.RecoverTransferredMessagesAsync([3, 4], ct).ConfigureAwait(false);
             await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
+            if (omitBoth)
+            {
+                await sut.RecoverTransferredMessagesAsync([4], ct).ConfigureAwait(false);
+                await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
+            }
             Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1 }));
             await sut.OnPublishReceivedAsync(BuildDataChangeMessage(2), [], []).ConfigureAwait(false);
-            await missing.Task.WaitAsync(ct).ConfigureAwait(false);
+            if (!omitBoth)
+            {
+                await missing.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            await WaitForKeepAliveBarrierAsync(sut, 4).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2 }));
+            m_mockServices.Verify(s => s.RepublishAsync(null, 50, 3, It.IsAny<CancellationToken>()),
+                omitBoth ? Times.Never() : Times.Once());
             await sut.OnPublishReceivedAsync(BuildDataChangeMessage(3), [], []).ConfigureAwait(false);
             await m_completion.WaitForQueuedAckAsync(4).WaitAsync(ct).ConfigureAwait(false);
             Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3, 4 }));
