@@ -1591,6 +1591,8 @@ namespace Opc.Ua.Client.Subscriptions
         {
             m_notDispatched.Remove(sequenceNumber);
             m_retryFailures?.Remove(sequenceNumber);
+            // A gap timeout may have recorded this sequence as replayable before the transfer.
+            _ = TryConsumeSkippedSequenceNumber(sequenceNumber);
             RecordSkippedSequenceNumbers(sequenceNumber, GetNextSequenceNumber(sequenceNumber), terminal: true);
             m_retiredSequence = 0;
         }
@@ -1996,14 +1998,17 @@ namespace Opc.Ua.Client.Subscriptions
         /// </summary>
         private async ValueTask<bool> TryRepublishGapAsync(uint missing, uint current, CancellationToken ct)
         {
+            if (m_delivery?.NotificationRecoveryInProgress == true)
+            {
+                DeferGap();
+                return false;
+            }
             bool recovered = await TryRepublishAsync(missing, current, ct).ConfigureAwait(false);
             if (!recovered && m_delivery != null)
             {
-                if (m_lastRepublishFailure == RepublishFailure.Transient &&
-                    RetryFailures(missing) >= kMaxConsecutiveRepublishFailures)
+                if (m_lastRepublishFailure == RepublishFailure.Transient)
                 {
-                    SettleRetiredSequence(missing);
-                    AdvanceRecoveredSequence(missing);
+                    DeferGap();
                 }
                 else if (m_lastRepublishFailure == RepublishFailure.Unavailable)
                 {
@@ -2012,6 +2017,14 @@ namespace Opc.Ua.Client.Subscriptions
                 }
             }
             return recovered;
+
+            void DeferGap()
+            {
+                m_retryTransfer = new TransferRecovery([missing], MessageGeneration, IsRetry: true)
+                {
+                    GapSequence = missing
+                };
+            }
         }
 
         private int RetryFailures(uint sequenceNumber)
@@ -2602,6 +2615,7 @@ namespace Opc.Ua.Client.Subscriptions
                 {
                     availableSequenceNumbers = deferred.Available;
                     isRetry = deferred.IsRetry;
+                    transfer = deferred;
                 }
                 m_retryTransfer = null;
                 if (m_delivery != null && !isRetry)
@@ -2703,9 +2717,8 @@ namespace Opc.Ua.Client.Subscriptions
                     {
                         break;
                     }
-                    if (HasRetiredPredecessor(sequenceNumber))
+                    if (HoldForPredecessor(sequenceNumber))
                     {
-                        PreserveTail(waitForActivation: true);
                         break;
                     }
                     // A buffered original may retire without making a Republish attempt of its own.
@@ -2741,6 +2754,10 @@ namespace Opc.Ua.Client.Subscriptions
                         if (terminal)
                         {
                             await CollectThroughAsync(sequenceNumber).ConfigureAwait(false);
+                            if (HoldForPredecessor(sequenceNumber))
+                            {
+                                break;
+                            }
                         }
                         if (terminal && originals != null && originals.Remove(sequenceNumber, out IncomingMessage late))
                         {
@@ -2748,6 +2765,14 @@ namespace Opc.Ua.Client.Subscriptions
                             // no longer has a copy. Do not spend another attempt on the same sequence.
                             m_lastRepublishFailure = RepublishFailure.None;
                             await DispatchQueuedAsync(late, OriginalRecovery.Unavailable).ConfigureAwait(false);
+                        }
+                        else if (transfer.GapSequence == sequenceNumber &&
+                            m_lastRepublishFailure == RepublishFailure.Unavailable)
+                        {
+                            // The retry ended, but another Publish worker may still carry the original.
+                            m_unavailableGap = sequenceNumber;
+                            m_retiredSequence = 0;
+                            break;
                         }
                         else if (m_delivery != null && m_lastRepublishFailure == RepublishFailure.Transient)
                         {
@@ -2760,9 +2785,8 @@ namespace Opc.Ua.Client.Subscriptions
                             break;
                         }
                     }
-                    if (HasRetiredPredecessor(sequenceNumber))
+                    if (HoldForPredecessor(sequenceNumber))
                     {
-                        PreserveTail(waitForActivation: Volatile.Read(ref m_transfer) == null);
                         break;
                     }
                     if (m_retiredSequence == sequenceNumber)
@@ -2866,6 +2890,16 @@ namespace Opc.Ua.Client.Subscriptions
                     }
                 }
 
+                bool HoldForPredecessor(uint successor)
+                {
+                    if (!HasRetiredPredecessor(successor))
+                    {
+                        return false;
+                    }
+                    PreserveTail(waitForActivation: Volatile.Read(ref m_transfer) == null);
+                    return true;
+                }
+
                 bool RecoveryInterrupted()
                 {
                     TransferRecovery? next = Volatile.Read(ref m_transfer);
@@ -2893,6 +2927,7 @@ namespace Opc.Ua.Client.Subscriptions
                             prepend ? [m_retiredSequence, .. tail] : tail.ToArray(), generation,
                             IsRetry: !waitForActivation && !prepend && RetryFailures(tail[0]) != 0)
                         {
+                            GapSequence = transfer.GapSequence,
                             WaitForActivation = waitForActivation
                         };
                     }
@@ -3011,6 +3046,11 @@ namespace Opc.Ua.Client.Subscriptions
 
         private sealed record TransferRecovery(IReadOnlyList<uint>? Available, long Generation, bool IsRetry = false)
         {
+            /// <summary>
+            /// An ordinary gap keeps its original deadline when a retry reports the copy unavailable.
+            /// </summary>
+            public uint GapSequence { get; init; }
+
             /// <summary>
             /// A retired decoder needs a new activation, not a retry triggered by old ingress.
             /// </summary>
