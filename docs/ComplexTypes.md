@@ -671,12 +671,13 @@ This control measures the cost of retaining and delivering values without a type
 
 ### Implementation map
 
-1. `SessionServiceGeneration` generates the `Session` forwarding methods and `ComplexTypeServiceAdapter`
-   from Core's `ISessionClientMethods` and its inherited service sets. Without lazy loading, calls go
-   straight to `SessionClientBatched`. With lazy loading, the adapter prepares the full request once and
-   converts the combined response. Session lifecycle calls, Cancel and continuation point release bypass
-   conversion. `BatchClient` uses the session's operation limits and checks the original generation before
-   each send. Each generation reuses its `ComplexValueOrigin` as the `IResponseContextFactory`.
+1. `ClientApiGenerator` uses the same service definitions for Core's `ISessionClientMethods` and the
+   client implementations. `Opc.Ua.Client` sets `StackSourceGeneratorMode` to `Client` to generate only
+   the `Session` overrides, `SessionEngineContext` forwarders and `ComplexTypeServiceAdapter` methods.
+   Without lazy loading, calls go straight to `SessionClientBatched`. With lazy loading, the adapter prepares
+   the full request once and converts the combined response. Session lifecycle calls, Cancel and continuation
+   point releases bypass conversion. `BatchClient` uses the session's operation limits and checks the original
+   generation before each send. Each generation reuses its `ComplexValueOrigin` as the `IResponseContextFactory`.
    The transport stores the factory with each wire request, not on the shared channel. It creates a
    decoder context for the matching response only.
    As the `IExtensionObjectCapturePolicy`, `ComplexValueOrigin` selects which fields to capture and holds

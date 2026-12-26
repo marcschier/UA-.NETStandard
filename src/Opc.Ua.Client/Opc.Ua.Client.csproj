@@ -13,7 +13,7 @@
     <DefineConstants>$(DefineConstants);OPCUA_V1_CLIENT</DefineConstants>
     <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net10.0'))">true</IsAotCompatible>
     <EnableConfigurationBindingGenerator>true</EnableConfigurationBindingGenerator>
-    <ModelSourceGeneratorSessionServices>true</ModelSourceGeneratorSessionServices>
+    <StackSourceGeneratorMode>Client</StackSourceGeneratorMode>
     <!--
       SYSLIB1100/1101: the configuration binding source generator emits informational
       diagnostics for properties whose type is an interface or non-default-constructible
@@ -60,8 +60,12 @@
     <ProjectReference Include="..\Opc.Ua.Core.Schema\Opc.Ua.Core.Schema.csproj" />
     <ProjectReference Include="..\Opc.Ua.Configuration\Opc.Ua.Configuration.csproj" />
   </ItemGroup>
+  <Import Project="..\..\tools\Opc.Ua.SourceGeneration.Stack\OPCFoundation.Opc.Ua.SourceGeneration.Stack.props" />
   <ItemGroup>
-    <CompilerVisibleProperty Include="ModelSourceGeneratorSessionServices" />
+    <ProjectReference Include="..\..\tools\Opc.Ua.SourceGeneration.Stack\Opc.Ua.SourceGeneration.Stack.csproj">
+      <OutputItemType>Analyzer</OutputItemType>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
     <ProjectReference Include="..\..\tools\Opc.Ua.SourceGeneration\Opc.Ua.SourceGeneration.csproj">
       <OutputItemType>Analyzer</OutputItemType>
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>

@@ -34,6 +34,14 @@ namespace Opc.Ua.SourceGeneration
         public static string ClassFactory => nameof(ClassFactory);
         public static string ClientApi => nameof(ClientApi);
         public static string ClientMethod => nameof(ClientMethod);
+        public static string SessionOverrides => nameof(SessionOverrides);
+        public static string SubscriptionMethods => nameof(SubscriptionMethods);
+        public static string ControlMethods => nameof(ControlMethods);
+        public static string DeliveryMethods => nameof(DeliveryMethods);
+        public static string ControlRequests => nameof(ControlRequests);
+        public static string DeliveryBypass => nameof(DeliveryBypass);
+        public static string ForwardTarget => nameof(ForwardTarget);
+        public static string PreparedArguments => nameof(PreparedArguments);
         public static string CodeName => nameof(CodeName);
         public static string CollectionType => nameof(CollectionType);
         public static string DataType => nameof(DataType);

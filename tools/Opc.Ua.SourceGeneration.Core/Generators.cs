@@ -1120,6 +1120,11 @@ namespace Opc.Ua.SourceGeneration
                 Telemetry = telemetry,
                 Options = options
             };
+            if (generatorType == StackGenerationType.Client)
+            {
+                new ClientApiGenerator(generatorContext).EmitSessionServices();
+                return;
+            }
             if ((generatorType & StackGenerationType.Stack) != 0)
             {
                 var clientApiGenerator = new ClientApiGenerator(generatorContext);
