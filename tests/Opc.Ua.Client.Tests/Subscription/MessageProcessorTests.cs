@@ -2325,24 +2325,54 @@ namespace Opc.Ua.Client.Subscriptions
         }
 
         /// <summary>
-        /// An ordinary gap still accepts a late original after a transient failure followed by eviction.
+        /// Completing a deferred gap resumes the same keep-alive's remaining consecutive advertisements.
         /// </summary>
         [Test]
         [CancelAfter(10_000)]
-        public async Task UnavailableGapRetryStillAcceptsInFlightOriginalAsync(CancellationToken ct)
+        public async Task GapRetryResumesRemainingKeepAliveCandidatesAsync(CancellationToken ct)
+        {
+            var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
+            await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
+                new FakeTimeProvider(), delivery) { Id = 50 };
+            SetupRepublishFailingFirst(2, 1);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+            for (int i = 0; i < 2; i++)
+            {
+                await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 4 }, [2, 3], [])
+                    .ConfigureAwait(false);
+            }
+            await m_completion.WaitForQueuedAckAsync(3).WaitAsync(ct).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3 }));
+        }
+
+        /// <summary>
+        /// An ordinary gap still accepts a late original after a transient failure followed by eviction.
+        /// </summary>
+        [TestCase(false)]
+        [TestCase(true)]
+        [CancelAfter(10_000)]
+        public async Task UnavailableGapRetryStillAcceptsInFlightOriginalAsync(bool emptyTransfer, CancellationToken ct)
         {
             var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
             await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
                 new FakeTimeProvider(), delivery) { Id = 50 };
             await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
             await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
-            foreach (bool unavailable in new[] { false, true })
+            var retried = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            for (int i = 0; i < 2; i++)
             {
-                SetupRepublishFailingFirst(2, 1, unavailable);
+                SetupRepublishFailingFirst(2, 1, unavailable: i == 1 && !emptyTransfer,
+                    onLastFailure: i == 1 ? () => retried.TrySetResult(true) : null);
                 sut.KeepAliveNotificationReceived.Reset();
                 await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 3 }, [2], [])
                     .ConfigureAwait(false);
                 await sut.KeepAliveNotificationReceived.WaitAsync(ct).ConfigureAwait(false);
+            }
+            await retried.Task.WaitAsync(ct).ConfigureAwait(false);
+            if (emptyTransfer)
+            {
+                await sut.RecoverTransferredMessagesAsync([], ct).ConfigureAwait(false);
             }
             await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
             await sut.OnPublishReceivedAsync(BuildDataChangeMessage(2), [], []).ConfigureAwait(false);
@@ -2457,6 +2487,14 @@ namespace Opc.Ua.Client.Subscriptions
             Assert.That(sut.DataSequenceNumbers, Is.EqualTo(terminal ? new uint[] { 1, 2, 4 } : [1, 2, 3, 4]));
             Assert.That(sut.RepublishedData.Contains(3), Is.EqualTo(!terminal));
             Assert.That(m_completion.QueuedAcks.Select(a => a.SequenceNumber), Is.EqualTo(sut.DataSequenceNumbers));
+            if (terminal)
+            {
+                await sut.RecoverTransferredMessagesAsync([3], ct).ConfigureAwait(false);
+                await WaitForKeepAliveBarrierAsync(sut, 5).ConfigureAwait(false);
+                Assert.That(m_completion.TrackedSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 4, 3 }));
+                Assert.That(m_completion.QueuedAcks.Select(a => a.SequenceNumber),
+                    Is.EqualTo(m_completion.TrackedSequenceNumbers));
+            }
             m_mockServices.Verify(s => s.RepublishAsync(null, 50, 3, It.IsAny<CancellationToken>()),
                 Times.Exactly(terminal ? 3 : 1));
         }

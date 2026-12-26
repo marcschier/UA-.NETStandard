@@ -1594,7 +1594,10 @@ namespace Opc.Ua.Client.Subscriptions
             // A gap timeout may have recorded this sequence as replayable before the transfer.
             _ = TryConsumeSkippedSequenceNumber(sequenceNumber);
             RecordSkippedSequenceNumbers(sequenceNumber, GetNextSequenceNumber(sequenceNumber), terminal: true);
-            m_retiredSequence = 0;
+            if (m_retiredSequence == sequenceNumber)
+            {
+                m_retiredSequence = 0;
+            }
         }
 
         /// <summary>
@@ -2617,6 +2620,11 @@ namespace Opc.Ua.Client.Subscriptions
                     isRetry = deferred.IsRetry;
                     transfer = deferred;
                 }
+                else if (availableSequenceNumbers != null && m_retryTransfer is { GapSequence: not 0 } gap &&
+                    !availableSequenceNumbers.Contains(gap.GapSequence))
+                {
+                    m_unavailableGap = gap.GapSequence;
+                }
                 m_retryTransfer = null;
                 if (m_delivery != null && !isRetry)
                 {
@@ -2774,6 +2782,20 @@ namespace Opc.Ua.Client.Subscriptions
                             m_retiredSequence = 0;
                             break;
                         }
+                        else if (m_delivery != null &&
+                            RetryFailures(sequenceNumber) >= kMaxConsecutiveRepublishFailures)
+                        {
+                            // The last attempt may have been interrupted by a retired predecessor.
+                            // Its limit still closes this slot, even when the predecessor owned the marker.
+                            SettleRetiredSequence(sequenceNumber);
+                        }
+                        else if (transfer.GapSequence == sequenceNumber &&
+                            m_lastRepublishFailure == RepublishFailure.Transient)
+                        {
+                            // A gap has no retired decoder. An empty transfer must not close its deadline.
+                            PreserveTail(waitForActivation: false);
+                            break;
+                        }
                         else if (m_delivery != null && m_lastRepublishFailure == RepublishFailure.Transient)
                         {
                             // Advertised-only predecessors have the same ordering requirement as originals.
@@ -2813,8 +2835,15 @@ namespace Opc.Ua.Client.Subscriptions
                     AdvanceRecoveredSequence(sequenceNumber);
                     ct.ThrowIfCancellationRequested();
                 }
-                await DrainPendingMessagesAsync(
-                    ct, advanced: LastDataSequenceNumberProcessed != previousDataSequenceNumber).ConfigureAwait(false);
+                bool advanced = LastDataSequenceNumberProcessed != previousDataSequenceNumber;
+                await DrainPendingMessagesAsync(ct, advanced).ConfigureAwait(false);
+                if (advanced && transfer.GapSequence != 0 && !RecoveryPending && m_keepAliveGapEnd != 0)
+                {
+                    // The triggering keep-alive could advertise several missing messages. Resume
+                    // the consecutive walk now rather than leaving the rest to the timeout skip.
+                    await RecoverMissingBeforeKeepAliveAsync(m_keepAliveGapEnd, GetKnownAvailableSequenceNumbers(), ct)
+                        .ConfigureAwait(false);
+                }
 
                 void CollectOriginals(uint through)
                 {
