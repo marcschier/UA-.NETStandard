@@ -596,10 +596,18 @@ namespace Opc.Ua.Client.Subscriptions
                 Task<bool>? waitForMessage = null;
                 while (true)
                 {
-                    if (m_messages.TryRead(out IncomingMessage incoming))
+                    TransferRecovery? resumed = null;
+                    IncomingMessage incoming = default;
+                    if (m_gapTail is { } tail && m_unavailableGap == 0 && !RecoveryPending)
+                    {
+                        resumed = tail;
+                        m_gapTail = null;
+                        incoming = IncomingMessage.TransferMarker();
+                    }
+                    if (resumed != null || m_messages.TryRead(out incoming))
                     {
                         TransferRecovery? transfer = incoming.IsTransfer
-                            ? Interlocked.Exchange(ref m_transfer, null)
+                            ? resumed ?? Interlocked.Exchange(ref m_transfer, null)
                             : m_retryTransfer is { WaitForActivation: false } retry ? retry : null;
                         if (!incoming.IsTransfer)
                         {
@@ -1646,7 +1654,7 @@ namespace Opc.Ua.Client.Subscriptions
         /// <summary>
         /// Only gap skips remain eligible for retransmission. Exhausted retries can still be acknowledged.
         /// </summary>
-        private bool CanReplaySkippedSequenceNumber(uint sequenceNumber)
+        private bool WasSkipped(uint sequenceNumber, bool terminal)
         {
             if (sequenceNumber == 0)
             {
@@ -1656,7 +1664,7 @@ namespace Opc.Ua.Client.Subscriptions
             {
                 if (m_skippedSequenceNumbers[i] == sequenceNumber)
                 {
-                    return m_terminalSkips?[i] != true;
+                    return (m_terminalSkips?[i] == true) == terminal;
                 }
             }
             return false;
@@ -1858,6 +1866,7 @@ namespace Opc.Ua.Client.Subscriptions
                 m_notDispatched.Clear();
                 m_retiredSequence = 0;
                 m_unavailableGap = 0;
+                m_gapTail = null;
                 m_retryFailures?.Clear();
                 m_retryTransfer = null;
                 await initializeAsync(ct).ConfigureAwait(false);
@@ -2050,7 +2059,8 @@ namespace Opc.Ua.Client.Subscriptions
             Func<uint, ValueTask>? beforeDispatch = null)
         {
             m_lastRepublishFailure = RepublishFailure.None;
-            if (m_unavailableGap != 0 && missing == m_unavailableGap)
+            if ((m_unavailableGap != 0 && missing == m_unavailableGap) ||
+                (m_terminalSkips != null && WasSkipped(missing, terminal: true)))
             {
                 m_lastRepublishFailure = RepublishFailure.Unavailable;
                 return false;
@@ -2581,6 +2591,7 @@ namespace Opc.Ua.Client.Subscriptions
         private async ValueTask RecoverTransferredMessagesCoreAsync(TransferRecovery transfer, CancellationToken ct)
         {
             (IReadOnlyList<uint>? availableSequenceNumbers, long generation, bool isRetry) = transfer;
+            bool reactivated = availableSequenceNumbers == null;
             Dictionary<uint, IncomingMessage>? originals = null;
             await m_messageDispatchGate.WaitAsync(ct).ConfigureAwait(false);
             try
@@ -2599,6 +2610,11 @@ namespace Opc.Ua.Client.Subscriptions
                     {
                         m_unavailableGap = gap.GapSequence;
                     }
+                }
+                if (availableSequenceNumbers != null && !isRetry)
+                {
+                    // A real transfer supersedes a previously held list. Readiness supplies no list.
+                    m_gapTail = null;
                 }
                 if (Volatile.Read(ref m_transfer) is TransferRecovery next)
                 {
@@ -2632,9 +2648,9 @@ namespace Opc.Ua.Client.Subscriptions
                     transfer = deferred;
                 }
                 m_retryTransfer = null;
-                if (m_delivery != null && !isRetry)
+                if (m_delivery != null && (reactivated || !isRetry))
                 {
-                    m_reactivated = availableSequenceNumbers == null;
+                    m_reactivated = reactivated;
                     Interlocked.Increment(ref m_recoveryEpoch);
                 }
                 BeginRecovery();
@@ -2713,13 +2729,21 @@ namespace Opc.Ua.Client.Subscriptions
                     {
                         break;
                     }
+                    if (m_unavailableGap != 0 && IsNewerSequenceNumber(sequenceNumber, m_unavailableGap) &&
+                        IsNewerSequenceNumber(m_unavailableGap, LastDataSequenceNumberProcessed) &&
+                        !m_pendingMessages.ContainsKey(m_unavailableGap) &&
+                        originals?.ContainsKey(m_unavailableGap) != true)
+                    {
+                        HoldGapTail(advertisedIndex);
+                        break;
+                    }
                     if (LastDataSequenceNumberProcessed != 0 &&
                         !IsNewerSequenceNumber(
                             sequenceNumber,
                             LastDataSequenceNumberProcessed) &&
                         !m_notDispatched.Contains(sequenceNumber) &&
                         m_retiredSequence != sequenceNumber &&
-                        !CanReplaySkippedSequenceNumber(sequenceNumber))
+                        !WasSkipped(sequenceNumber, terminal: false))
                     {
                         // The subscription survived the transfer with its
                         // dedup gate intact (reconnect onto the same
@@ -2790,7 +2814,14 @@ namespace Opc.Ua.Client.Subscriptions
                             {
                                 if (disposition == RepublishFailure.Unavailable)
                                 {
-                                    m_unavailableGap = sequenceNumber;
+                                    if (IsOrdinaryGap(sequenceNumber))
+                                    {
+                                        m_unavailableGap = sequenceNumber;
+                                    }
+                                    else
+                                    {
+                                        SettleRetiredSequence(sequenceNumber);
+                                    }
                                 }
                                 break;
                             }
@@ -2809,6 +2840,7 @@ namespace Opc.Ua.Client.Subscriptions
                             // The retry ended, but another Publish worker may still carry the original.
                             m_unavailableGap = sequenceNumber;
                             m_retiredSequence = 0;
+                            HoldGapTail(advertisedIndex + 1);
                             break;
                         }
                         else if (m_delivery != null && (m_lastRepublishFailure == RepublishFailure.Unavailable ||
@@ -2869,9 +2901,20 @@ namespace Opc.Ua.Client.Subscriptions
 
                 bool IsOrdinaryGap(uint number)
                 {
-                    return transfer.GapSequence == number || (isRetry && transfer.GapSequence != 0 &&
+                    return transfer.GapSequence == number || (transfer.GapSequence != 0 && m_keepAliveGapEnd != 0 &&
                         IsNewerSequenceNumber(number, transfer.GapSequence) &&
                         IsNewerSequenceNumber(m_keepAliveGapEnd, number));
+                }
+
+                void HoldGapTail(int start)
+                {
+                    if (start < advertised.Length)
+                    {
+                        m_gapTail = new TransferRecovery(advertised.AsSpan(start).ToArray(), generation, IsRetry: true)
+                        {
+                            GapSequence = IsOrdinaryGap(advertised[start]) ? advertised[start] : 0
+                        };
+                    }
                 }
 
                 void CollectOriginals(uint through)
@@ -3203,6 +3246,7 @@ namespace Opc.Ua.Client.Subscriptions
         private readonly INotificationDelivery? m_delivery;
         private TransferRecovery? m_transfer;
         private TransferRecovery? m_retryTransfer;
+        private TransferRecovery? m_gapTail;
         private int m_recoveryEpoch;
         private bool m_reactivated;
         private uint m_retiredSequence;

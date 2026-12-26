@@ -2373,6 +2373,41 @@ namespace Opc.Ua.Client.Subscriptions
         }
 
         /// <summary>
+        /// An unavailable gap delays but does not discard the remainder of a newer transfer list.
+        /// </summary>
+        [TestCase(false)]
+        [TestCase(true)]
+        [CancelAfter(10_000)]
+        public async Task GapRetainsFreshTransferTailUntilOriginalOrTimeoutAsync(bool late, CancellationToken ct)
+        {
+            var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
+            var clock = new FakeTimeProvider();
+            await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
+                clock, delivery) { Id = 50 };
+            SetupRepublishFailingFirst(2, 1);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+            await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 3 }, [2], [])
+                .ConfigureAwait(false);
+            await sut.KeepAliveNotificationReceived.WaitAsync(ct).ConfigureAwait(false);
+            SetupRepublishFailingFirst(2, 1, unavailable: true);
+            await sut.RecoverTransferredMessagesAsync([2, 3], ct).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1 }));
+            if (late)
+            {
+                await sut.OnPublishReceivedAsync(BuildDataChangeMessage(2), [], []).ConfigureAwait(false);
+            }
+            else
+            {
+                clock.Advance(TimeSpan.FromSeconds(3));
+            }
+            await m_completion.WaitForQueuedAckAsync(late ? 3 : 2).WaitAsync(ct).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(late ? new uint[] { 1, 2, 3 } : [1, 3]));
+            m_mockServices.Verify(s => s.RepublishAsync(null, 50, 3, It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        /// <summary>
         /// An ordinary gap still accepts a late original after a transient failure followed by eviction.
         /// </summary>
         [TestCase(false, false)]
