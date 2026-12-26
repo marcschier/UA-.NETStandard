@@ -2296,6 +2296,33 @@ namespace Opc.Ua.Client.Subscriptions
         }
 
         /// <summary>
+        /// An ordinary gap still accepts a late original after a transient failure followed by eviction.
+        /// </summary>
+        [Test]
+        [CancelAfter(10_000)]
+        public async Task UnavailableGapRetryStillAcceptsInFlightOriginalAsync(CancellationToken ct)
+        {
+            var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
+            await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
+                new FakeTimeProvider(), delivery) { Id = 50 };
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+            foreach (bool unavailable in new[] { false, true })
+            {
+                SetupRepublishFailingFirst(2, 1, unavailable);
+                sut.KeepAliveNotificationReceived.Reset();
+                await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 3 }, [2], [])
+                    .ConfigureAwait(false);
+                await sut.KeepAliveNotificationReceived.WaitAsync(ct).ConfigureAwait(false);
+            }
+            await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(2), [], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(2).WaitAsync(ct).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2 }));
+            m_mockServices.Verify(s => s.RepublishAsync(null, 50, 2, It.IsAny<CancellationToken>()), Times.Exactly(2));
+        }
+
+        /// <summary>
         /// A fresh availability list does not reset the retry budget for the same subscription sequence.
         /// </summary>
         [Test]
@@ -2320,10 +2347,12 @@ namespace Opc.Ua.Client.Subscriptions
         /// <summary>
         /// A second recovery that retires a newly arrived predecessor must hold the converted successor.
         /// </summary>
-        [TestCase(false)]
-        [TestCase(true)]
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
         [CancelAfter(10_000)]
-        public async Task TransferHoldsSuccessorAcrossRetiredPredecessorAsync(bool reactivate, CancellationToken ct)
+        public async Task TransferHoldsSuccessorAcrossRetiredPredecessorAsync(
+            bool reactivate, bool lateMarker, CancellationToken ct)
         {
             var converting = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2356,6 +2385,14 @@ namespace Opc.Ua.Client.Subscriptions
             await sut.OnPublishReceivedAsync(original, [2], []).ConfigureAwait(false);
             release.SetResult(true);
             await earlier.Task.WaitAsync(ct).ConfigureAwait(false);
+            if (lateMarker)
+            {
+                delivery.NotificationRecoveryInProgress = true;
+                retire.SetResult(true);
+                await WaitForKeepAliveBarrierAsync(sut, 5).ConfigureAwait(false);
+                Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1 }));
+                delivery.NotificationRecoveryInProgress = false;
+            }
             if (reactivate)
             {
                 sut.RecoverAfterReactivation();
@@ -2364,9 +2401,10 @@ namespace Opc.Ua.Client.Subscriptions
             {
                 await sut.RecoverTransferredMessagesAsync([2, 3, 4], ct).ConfigureAwait(false);
             }
-            retire.SetResult(true);
+            retire.TrySetResult(true);
             await WaitForKeepAliveBarrierAsync(sut, 5).ConfigureAwait(false);
             Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3, 4 }));
+            Assert.That(sut.RepublishedData, Does.Contain(3u));
             Assert.That(m_completion.QueuedAcks.Select(a => a.SequenceNumber), Is.EqualTo(sut.DataSequenceNumbers));
             m_mockServices.Verify(s => s.RepublishAsync(null, 50, 3, It.IsAny<CancellationToken>()), Times.Once);
         }
@@ -5218,6 +5256,7 @@ namespace Opc.Ua.Client.Subscriptions
             public PublishState PublishState { get; set; }
             public List<uint> ReceivedSequenceNumbers { get; } = [];
             public List<uint> DataSequenceNumbers { get; } = [];
+            public List<uint> RepublishedData { get; } = [];
             public AsyncManualResetEvent StatusChangeNotificationReceived { get; } = new();
             public DeferredCallbackMode DeferredCallbackMode { get; init; }
 
@@ -5268,6 +5307,10 @@ namespace Opc.Ua.Client.Subscriptions
             {
                 ReceivedSequenceNumbers.Add(sequenceNumber);
                 DataSequenceNumbers.Add(sequenceNumber);
+                if ((publishStateMask & PublishState.Republish) != 0)
+                {
+                    RepublishedData.Add(sequenceNumber);
+                }
                 if (publishStateMask != PublishState.None)
                 {
                     PublishState = publishStateMask;
