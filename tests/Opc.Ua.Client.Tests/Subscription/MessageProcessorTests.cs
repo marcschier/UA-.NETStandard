@@ -2327,11 +2327,25 @@ namespace Opc.Ua.Client.Subscriptions
         /// <summary>
         /// Completing a deferred gap resumes the same keep-alive's remaining consecutive advertisements.
         /// </summary>
-        [Test]
+        [TestCase(false, false)]
+        [TestCase(false, true)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
         [CancelAfter(10_000)]
-        public async Task GapRetryResumesRemainingKeepAliveCandidatesAsync(CancellationToken ct)
+        public async Task GapRetryResumesRemainingKeepAliveCandidatesAsync(
+            bool queued, bool ready, CancellationToken ct)
         {
-            var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var delivery = new FakeNotificationDelivery(async (message, token) =>
+            {
+                if (message.SequenceNumber == 2)
+                {
+                    entered.TrySetResult(true);
+                    await release.Task.WaitAsync(token).ConfigureAwait(false);
+                }
+                return message;
+            });
             await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
                 new FakeTimeProvider(), delivery) { Id = 50 };
             SetupRepublishFailingFirst(2, 1);
@@ -2342,17 +2356,31 @@ namespace Opc.Ua.Client.Subscriptions
                 await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 4 }, [2, 3], [])
                     .ConfigureAwait(false);
             }
+            await entered.Task.WaitAsync(ct).ConfigureAwait(false);
+            if (queued)
+            {
+                await sut.OnPublishReceivedAsync(BuildDataChangeMessage(3), [3], []).ConfigureAwait(false);
+            }
+            if (ready)
+            {
+                sut.RecoverAfterReactivation();
+            }
+            release.TrySetResult(true);
             await m_completion.WaitForQueuedAckAsync(3).WaitAsync(ct).ConfigureAwait(false);
             Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3 }));
+            m_mockServices.Verify(s => s.RepublishAsync(null, 50, 3, It.IsAny<CancellationToken>()),
+                queued ? Times.Never() : Times.Once());
         }
 
         /// <summary>
         /// An ordinary gap still accepts a late original after a transient failure followed by eviction.
         /// </summary>
-        [TestCase(false)]
-        [TestCase(true)]
+        [TestCase(false, false)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
         [CancelAfter(10_000)]
-        public async Task UnavailableGapRetryStillAcceptsInFlightOriginalAsync(bool emptyTransfer, CancellationToken ct)
+        public async Task UnavailableGapRetryStillAcceptsInFlightOriginalAsync(
+            bool emptyTransfer, bool freshList, CancellationToken ct)
         {
             var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
             await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
@@ -2364,6 +2392,11 @@ namespace Opc.Ua.Client.Subscriptions
             {
                 SetupRepublishFailingFirst(2, 1, unavailable: i == 1 && !emptyTransfer,
                     onLastFailure: i == 1 ? () => retried.TrySetResult(true) : null);
+                if (i == 1 && freshList)
+                {
+                    await sut.RecoverTransferredMessagesAsync([2], ct).ConfigureAwait(false);
+                    break;
+                }
                 sut.KeepAliveNotificationReceived.Reset();
                 await sut.OnPublishReceivedAsync(new NotificationMessage { SequenceNumber = 3 }, [2], [])
                     .ConfigureAwait(false);
@@ -2406,14 +2439,16 @@ namespace Opc.Ua.Client.Subscriptions
         /// <summary>
         /// A second recovery that retires a newly arrived predecessor must hold the converted successor.
         /// </summary>
-        [TestCase(false, false, false)]
-        [TestCase(true, false, false)]
-        [TestCase(true, true, false)]
-        [TestCase(true, true, true)]
+        [TestCase(false, false, null)]
+        [TestCase(true, false, null)]
+        [TestCase(true, true, null)]
+        [TestCase(true, true, "timeout")]
+        [TestCase(true, true, "unavailable")]
         [CancelAfter(10_000)]
         public async Task TransferHoldsSuccessorAcrossRetiredPredecessorAsync(
-            bool reactivate, bool lateMarker, bool terminal, CancellationToken ct)
+            bool reactivate, bool lateMarker, string? lastFailure, CancellationToken ct)
         {
+            bool terminal = lastFailure != null;
             var converting = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var earlier = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2446,6 +2481,10 @@ namespace Opc.Ua.Client.Subscriptions
                         {
                             converting.TrySetResult(true);
                             await release.Task.WaitAsync(token).ConfigureAwait(false);
+                            if (lastFailure == "unavailable")
+                            {
+                                throw new ServiceResultException(StatusCodes.BadMessageNotAvailable);
+                            }
                         }
                         throw new ServiceResultException(StatusCodes.BadTimeout);
                     });

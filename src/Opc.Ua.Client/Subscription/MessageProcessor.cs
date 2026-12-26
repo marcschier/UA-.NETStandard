@@ -2589,6 +2589,17 @@ namespace Opc.Ua.Client.Subscriptions
                 {
                     return;
                 }
+                if (availableSequenceNumbers != null && m_retryTransfer is { GapSequence: not 0 } gap)
+                {
+                    if (availableSequenceNumbers.Contains(gap.GapSequence))
+                    {
+                        transfer = transfer with { GapSequence = gap.GapSequence };
+                    }
+                    else
+                    {
+                        m_unavailableGap = gap.GapSequence;
+                    }
+                }
                 if (Volatile.Read(ref m_transfer) is TransferRecovery next)
                 {
                     // A ready signal posted between dequeue and gate acquisition has no list of its own.
@@ -2620,11 +2631,6 @@ namespace Opc.Ua.Client.Subscriptions
                     isRetry = deferred.IsRetry;
                     transfer = deferred;
                 }
-                else if (availableSequenceNumbers != null && m_retryTransfer is { GapSequence: not 0 } gap &&
-                    !availableSequenceNumbers.Contains(gap.GapSequence))
-                {
-                    m_unavailableGap = gap.GapSequence;
-                }
                 m_retryTransfer = null;
                 if (m_delivery != null && !isRetry)
                 {
@@ -2642,6 +2648,23 @@ namespace Opc.Ua.Client.Subscriptions
                 // Merge local originals through the last advertised or interrupted sequence
                 // before advancing the gate, even when the server no longer holds a copy.
                 RemoveStalePendingMessages();
+                if (isRetry && transfer.GapSequence != 0 && m_keepAliveGapEnd != 0)
+                {
+                    // Include consecutive keep-alive candidates in this walk. Each one gets the
+                    // same ingress reconciliation and readiness handling as the interrupted gap.
+                    var consecutive = new HashSet<uint>(availableSequenceNumbers);
+                    uint nextGap = GetNextSequenceNumber(transfer.GapSequence);
+                    while (IsNewerSequenceNumber(m_keepAliveGapEnd, nextGap) &&
+                        (m_gapAvailableSequenceNumbers.Contains(nextGap) || m_pendingMessages.ContainsKey(nextGap)))
+                    {
+                        if (m_gapAvailableSequenceNumbers.Contains(nextGap))
+                        {
+                            consecutive.Add(nextGap);
+                        }
+                        nextGap = GetNextSequenceNumber(nextGap);
+                    }
+                    availableSequenceNumbers = [.. consecutive];
+                }
                 uint[] advertised = SortAscendingWrapAware(availableSequenceNumbers);
                 var sequenceNumbers = new HashSet<uint>(advertised);
                 uint newest = advertised.Length == 0 ? m_retiredSequence : advertised[advertised.Length - 1];
@@ -2761,11 +2784,17 @@ namespace Opc.Ua.Client.Subscriptions
                                 RetryFailures(sequenceNumber) >= kMaxConsecutiveRepublishFailures);
                         if (terminal)
                         {
+                            RepublishFailure disposition = m_lastRepublishFailure;
                             await CollectThroughAsync(sequenceNumber).ConfigureAwait(false);
                             if (HoldForPredecessor(sequenceNumber))
                             {
+                                if (disposition == RepublishFailure.Unavailable)
+                                {
+                                    m_unavailableGap = sequenceNumber;
+                                }
                                 break;
                             }
+                            m_lastRepublishFailure = disposition;
                         }
                         if (terminal && originals != null && originals.Remove(sequenceNumber, out IncomingMessage late))
                         {
@@ -2774,7 +2803,7 @@ namespace Opc.Ua.Client.Subscriptions
                             m_lastRepublishFailure = RepublishFailure.None;
                             await DispatchQueuedAsync(late, OriginalRecovery.Unavailable).ConfigureAwait(false);
                         }
-                        else if (transfer.GapSequence == sequenceNumber &&
+                        else if (IsOrdinaryGap(sequenceNumber) &&
                             m_lastRepublishFailure == RepublishFailure.Unavailable)
                         {
                             // The retry ended, but another Publish worker may still carry the original.
@@ -2782,14 +2811,14 @@ namespace Opc.Ua.Client.Subscriptions
                             m_retiredSequence = 0;
                             break;
                         }
-                        else if (m_delivery != null &&
-                            RetryFailures(sequenceNumber) >= kMaxConsecutiveRepublishFailures)
+                        else if (m_delivery != null && (m_lastRepublishFailure == RepublishFailure.Unavailable ||
+                            RetryFailures(sequenceNumber) >= kMaxConsecutiveRepublishFailures))
                         {
                             // The last attempt may have been interrupted by a retired predecessor.
                             // Its limit still closes this slot, even when the predecessor owned the marker.
                             SettleRetiredSequence(sequenceNumber);
                         }
-                        else if (transfer.GapSequence == sequenceNumber &&
+                        else if (IsOrdinaryGap(sequenceNumber) &&
                             m_lastRepublishFailure == RepublishFailure.Transient)
                         {
                             // A gap has no retired decoder. An empty transfer must not close its deadline.
@@ -2835,14 +2864,14 @@ namespace Opc.Ua.Client.Subscriptions
                     AdvanceRecoveredSequence(sequenceNumber);
                     ct.ThrowIfCancellationRequested();
                 }
-                bool advanced = LastDataSequenceNumberProcessed != previousDataSequenceNumber;
-                await DrainPendingMessagesAsync(ct, advanced).ConfigureAwait(false);
-                if (advanced && transfer.GapSequence != 0 && !RecoveryPending && m_keepAliveGapEnd != 0)
+                await DrainPendingMessagesAsync(
+                    ct, advanced: LastDataSequenceNumberProcessed != previousDataSequenceNumber).ConfigureAwait(false);
+
+                bool IsOrdinaryGap(uint number)
                 {
-                    // The triggering keep-alive could advertise several missing messages. Resume
-                    // the consecutive walk now rather than leaving the rest to the timeout skip.
-                    await RecoverMissingBeforeKeepAliveAsync(m_keepAliveGapEnd, GetKnownAvailableSequenceNumbers(), ct)
-                        .ConfigureAwait(false);
+                    return transfer.GapSequence == number || (isRetry && transfer.GapSequence != 0 &&
+                        IsNewerSequenceNumber(number, transfer.GapSequence) &&
+                        IsNewerSequenceNumber(m_keepAliveGapEnd, number));
                 }
 
                 void CollectOriginals(uint through)
@@ -2956,7 +2985,7 @@ namespace Opc.Ua.Client.Subscriptions
                             prepend ? [m_retiredSequence, .. tail] : tail.ToArray(), generation,
                             IsRetry: !waitForActivation && !prepend && RetryFailures(tail[0]) != 0)
                         {
-                            GapSequence = transfer.GapSequence,
+                            GapSequence = !tail.IsEmpty && IsOrdinaryGap(tail[0]) ? tail[0] : transfer.GapSequence,
                             WaitForActivation = waitForActivation
                         };
                     }
