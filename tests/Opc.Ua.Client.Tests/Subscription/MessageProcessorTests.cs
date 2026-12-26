@@ -2524,6 +2524,57 @@ namespace Opc.Ua.Client.Subscriptions
         }
 
         /// <summary>
+        /// An older buffered successor establishes the interval as soon as the first data cursor is known.
+        /// </summary>
+        [Test]
+        [CancelAfter(10_000)]
+        public async Task TransferSeesSuccessorBufferedBeforeFirstDeliveryAsync(CancellationToken ct)
+        {
+            var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
+            await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
+                new FakeTimeProvider(), delivery) { Id = 50 };
+            SetupRepublish();
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(4), [3, 4], []).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 5).ConfigureAwait(false);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+            await sut.RecoverTransferredMessagesAsync([2, 4], ct).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 4).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2 }));
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(3), [], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(4).WaitAsync(ct).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 2, 3, 4 }));
+        }
+
+        /// <summary>
+        /// A later buffered hole must not expire on the deadline for the first one.
+        /// </summary>
+        [Test]
+        [CancelAfter(10_000)]
+        public async Task LaterBufferedGapGetsItsOwnDeadlineAsync(CancellationToken ct)
+        {
+            var delivery = new FakeNotificationDelivery((message, _) => new ValueTask<NotificationMessage>(message));
+            var clock = new FakeTimeProvider();
+            await using var sut = new TestMessageProcessor(m_mockServices.Object, m_completion, m_telemetry,
+                clock, delivery) { Id = 50 };
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(1), [1], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(1).WaitAsync(ct).ConfigureAwait(false);
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(3), [], []).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
+            clock.Advance(TimeSpan.FromMilliseconds(2400));
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(5), [], []).ConfigureAwait(false);
+            await WaitForMissingCountAsync(sut, 2).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 3).ConfigureAwait(false);
+            clock.Advance(TimeSpan.FromMilliseconds(150));
+            await m_completion.WaitForQueuedAckAsync(2).WaitAsync(ct).ConfigureAwait(false);
+            await WaitForKeepAliveBarrierAsync(sut, 4).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 3 }));
+            await sut.OnPublishReceivedAsync(BuildDataChangeMessage(4), [], []).ConfigureAwait(false);
+            await m_completion.WaitForQueuedAckAsync(4).WaitAsync(ct).ConfigureAwait(false);
+            Assert.That(sut.DataSequenceNumbers, Is.EqualTo(new uint[] { 1, 3, 4, 5 }));
+        }
+
+        /// <summary>
         /// Expiring an unavailable predecessor must not skip the first transient failure in the held tail.
         /// </summary>
         [Test]

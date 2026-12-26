@@ -173,7 +173,8 @@ namespace Opc.Ua.Client.Subscriptions
         }
 
         private bool RecoveryPending =>
-            m_retiredSequence != 0 || m_retryTransfer != null || Volatile.Read(ref m_transfer) != null;
+            (m_retiredSequence != 0 && m_gapTail == null) ||
+            m_retryTransfer != null || Volatile.Read(ref m_transfer) != null;
 
         /// <summary>
         /// The gap buffer reached its limit in messages or in retained bytes, so the
@@ -785,7 +786,7 @@ namespace Opc.Ua.Client.Subscriptions
         {
             uint curSeqNum = incoming.Message.SequenceNumber;
             uint retired = m_retiredSequence;
-            if (retired != 0 && m_retryTransfer == null && Volatile.Read(ref m_transfer) == null &&
+            if (retired != 0 && m_gapTail == null && m_retryTransfer == null && Volatile.Read(ref m_transfer) == null &&
                 m_delivery?.NotificationRecoveryInProgress != true &&
                 incoming.AvailableSequenceNumbers.Contains(retired))
             {
@@ -1139,14 +1140,6 @@ namespace Opc.Ua.Client.Subscriptions
             {
                 m_gapStartedTimestamp = TimeProvider.GetTimestamp();
                 m_gapRecoveryAttempted = false;
-            }
-            if (m_delivery != null && LastDataSequenceNumberProcessed != 0 &&
-                IsNewerSequenceNumber(sequenceNumber, GetNextSequenceNumber(LastDataSequenceNumberProcessed)) &&
-                IsNewerSequenceNumber(sequenceNumber, m_keepAliveGapEnd))
-            {
-                // A transfer may arrive before reorder grace or any keep-alive. Preserve the interval
-                // proven by this successor even if an earlier original is buffered during activation.
-                m_keepAliveGapEnd = sequenceNumber;
             }
         }
 
@@ -2620,6 +2613,17 @@ namespace Opc.Ua.Client.Subscriptions
                 {
                     return;
                 }
+                // Transfer considers the entire buffered interval, including data buffered before
+                // the first delivery. Ordinary expiry still stops at the oldest buffered successor.
+                uint ordinaryGapEnd = m_keepAliveGapEnd;
+                foreach (uint buffered in m_pendingMessages.Keys)
+                {
+                    if (IsNewerSequenceNumber(buffered, LastDataSequenceNumberProcessed) &&
+                        IsNewerSequenceNumber(buffered, ordinaryGapEnd))
+                    {
+                        ordinaryGapEnd = buffered;
+                    }
+                }
                 if (availableSequenceNumbers != null && m_retryTransfer is { GapSequence: not 0 } gap)
                 {
                     transfer = transfer with { GapSequence = gap.GapSequence };
@@ -2634,7 +2638,7 @@ namespace Opc.Ua.Client.Subscriptions
                     m_gapTail = null;
                     uint firstMissing = GetNextSequenceNumber(LastDataSequenceNumberProcessed);
                     if (LastDataSequenceNumberProcessed != 0 &&
-                        m_keepAliveGapEnd != 0 && IsNewerSequenceNumber(m_keepAliveGapEnd, firstMissing))
+                        ordinaryGapEnd != 0 && IsNewerSequenceNumber(ordinaryGapEnd, firstMissing))
                     {
                         // The proven interval includes later holes even when its first slot is advertised.
                         transfer = transfer with { GapSequence = firstMissing };
@@ -2697,15 +2701,6 @@ namespace Opc.Ua.Client.Subscriptions
                 // Merge local originals through the last advertised or interrupted sequence
                 // before advancing the gate, even when the server no longer holds a copy.
                 RemoveStalePendingMessages();
-                uint ordinaryGapEnd = m_keepAliveGapEnd;
-                if (m_pendingMessages.Count != 0)
-                {
-                    uint firstBuffered = GetOldestPendingSequenceNumber();
-                    if (IsNewerSequenceNumber(firstBuffered, ordinaryGapEnd))
-                    {
-                        ordinaryGapEnd = firstBuffered;
-                    }
-                }
                 if (isRetry && transfer.GapSequence != 0 && m_keepAliveGapEnd != 0 &&
                     IsNewerSequenceNumber(transfer.GapSequence, LastDataSequenceNumberProcessed))
                 {
